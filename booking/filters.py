@@ -9,6 +9,8 @@ class OrderFilter(django_filters.FilterSet):
     """订单过滤器"""
     
     status = django_filters.CharFilter(method='filter_status')
+    start_date = django_filters.DateFilter(field_name='created_at', lookup_expr='date__gte')
+    end_date = django_filters.DateFilter(field_name='created_at', lookup_expr='date__lte')
     order_number = django_filters.CharFilter(lookup_expr='icontains')
     created_at_after = django_filters.DateTimeFilter(
         field_name='created_at', lookup_expr='gte'

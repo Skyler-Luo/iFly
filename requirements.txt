@@ -37,12 +37,14 @@ django-simple-captcha==0.6.2
 django-werkzeug-debugger-runserver==0.3.1
 djangorestframework==3.15.0
 djangorestframework-simplejwt==5.3.1
+drf-yasg==1.21.11
 docopt==0.6.2
 executing==2.2.0
 fastjsonschema==2.21.1
 filemagic==1.6
 future==1.0.0
 hyperlink==21.0.0
+hypothesis==6.148.8
 idna==3.10
 incremental==24.7.2
 ipython==8.12.3

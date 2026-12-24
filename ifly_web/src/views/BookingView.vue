@@ -106,11 +106,11 @@
                             </div>
                             <div class="price-item" v-if="flight">
                                 <div class="price-desc">机场建设费</div>
-                                <div class="price-amount">¥50 × {{ passengerCount }}</div>
+                                <div class="price-amount">¥{{ flight.airport_fee }} × {{ passengerCount }}</div>
                             </div>
                             <div class="price-item" v-if="flight">
                                 <div class="price-desc">燃油附加费</div>
-                                <div class="price-amount">¥30 × {{ passengerCount }}</div>
+                                <div class="price-amount">¥{{ flight.fuel_fee }} × {{ passengerCount }}</div>
                             </div>
                             <div class="price-total" v-if="flight">
                                 <div class="total-label">总计</div>
@@ -249,14 +249,11 @@ export default {
             if (!this.flight) return 0;
             console.log('计算舱位价格:', this.flight);
 
-            // 直接使用API返回的舱位价格
-            const price = this.flight.cabin_price || this.flight.cabinPrice || this.flight.price || 0;
-            console.log('使用价格:', price);
-            return price;
+            return Number(this.flight.cabin_price);
         },
         totalPrice() {
-            // 基础票价 + 机场建设费(50) + 燃油附加费(30)
-            const perPersonPrice = this.cabinPrice + 50 + 30;
+            if (!this.flight) return '0.00';
+            const perPersonPrice = this.cabinPrice + this.flight.airport_fee + this.flight.fuel_fee;
             return (perPersonPrice * this.passengerCount).toFixed(2);
         },
         hasSavedPassengers() {
@@ -285,7 +282,6 @@ export default {
             if (savedState) {
                 try {
                     const state = JSON.parse(savedState);
-                    console.log('恢复预订状态:', state);
 
                     // 如果当前页面的航班ID与保存的状态一致，则恢复状态
                     if (state.flightId === this.$route.params.flightId) {
@@ -359,8 +355,8 @@ export default {
                         arrivalTime: data.arrival_time || data.arrivalTime,
                         duration: data.duration || 0,
                         price: data.price || 0,
-                        cabinPrice: data.cabin_price || data.cabinPrice || data.price || 0,
-                        discount: data.discount || 1,
+                        cabinPrice: data.cabin_price ?? data.cabinPrice ?? data.price ?? 0,
+                        discount: data.discount ?? 1,
                         availableSeats: data.available_seats || data.availableSeats || 0,
                         aircraft: data.aircraft || '未知机型',
                         airports: {
@@ -385,7 +381,9 @@ export default {
                         departure_time: data.departure_time || data.departureTime,
                         arrival_time: data.arrival_time || data.arrivalTime,
                         available_seats: data.available_seats || data.availableSeats || 0,
-                        cabin_price: data.cabin_price || data.cabinPrice || data.price || 0,
+                        cabin_price: Number(data.cabin_price ?? data.cabinPrice ?? data.price ?? 0),
+                        airport_fee: Number(data.airport_fee ?? 50),
+                        fuel_fee: Number(data.fuel_fee ?? 30),
                     };
 
                     console.log('获取到航班数据，ID:', this.flight.id);
@@ -697,11 +695,7 @@ export default {
                     phone: this.contactInfo.phone,
                     email: this.contactInfo.email
                 },
-                payment_method: this.paymentMethod,
-                total_price: String(parseFloat(this.totalPrice)),
-                cabin_price: String(parseFloat(this.cabinPrice)),
-                base_price: String(parseFloat(this.flight.price || 0)),
-                discount: String(parseFloat(this.flight.discount || 1))
+                payment_method: this.paymentMethod
             };
 
             // 数据有效性验证
@@ -733,9 +727,6 @@ export default {
                 this.$message.error(errorMsg);
                 return;
             }
-
-            // 记录调试信息
-            console.log('提交订单数据:', JSON.stringify(orderData));
 
             // 提交订单
             api.orders.create(orderData)

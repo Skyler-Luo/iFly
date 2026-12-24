@@ -181,6 +181,20 @@ class UserProfileAPITest(APITestCase):
         self.assertEqual(response.data['username'], 'testuser')
         self.assertEqual(response.data['email'], 'test@example.com')
 
+    def test_profile_requires_login(self):
+        self.client.force_authenticate(user=None)
+        self.client.credentials()
+        self.assertEqual(self.client.get(reverse('profile')).status_code, 401)
+
+    def test_invalid_avatar_keeps_existing_profile(self):
+        self.client.force_authenticate(self.user)
+        response = self.client.patch(reverse('profile-update'), {
+            'avatar': 'data:image/png;base64,not-an-image', 'real_name': '未保存',
+        }, format='json')
+        self.assertEqual(response.status_code, 400)
+        self.user.refresh_from_db()
+        self.assertNotEqual(self.user.real_name, '未保存')
+
     def test_update_profile(self):
         """测试更新个人资料"""
         url = reverse('profile-update')

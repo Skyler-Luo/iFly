@@ -323,7 +323,7 @@
 
 
 <script>
-import axios from 'axios';
+import api from '@/services/api';
 
 export default {
     name: 'SearchForm',
@@ -370,9 +370,9 @@ export default {
         },
         async fetchCities() {
             try {
-                const response = await axios.get('http://127.0.0.1:8000/api/core/cities/')
-                if (response.data && Array.isArray(response.data)) {
-                    this.cities = response.data;
+                const response = await api.core.getCities()
+                if (Array.isArray(response)) {
+                    this.cities = response;
                 } else {
                     this.setDefaultCities();
                 }

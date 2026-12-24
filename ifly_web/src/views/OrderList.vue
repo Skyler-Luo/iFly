@@ -34,10 +34,10 @@
                         <div class="order-info">
                             <div class="order-number">订单号: {{ order.orderNumber }}</div>
                             <div class="order-time">下单时间: {{ formatDateTime(order.createdAt) }}</div>
-                            <div class="remaining-time" v-if="order.status === 'pending' && getRemainingSeconds(order) > 0">
+                            <div class="remaining-time" v-if="order.status === 'pending' && order.remainingTime > 0">
                                 <span class="remaining-label">剩余支付时间:</span>
                                 <CountdownTimer 
-                                    :remaining-seconds="getRemainingSeconds(order)"
+                                    :remaining-seconds="order.remainingTime"
                                     :warning-threshold="300"
                                     :show-icon="false"
                                     :auto-countdown="true"
@@ -78,7 +78,7 @@
                             <span class="price-amount">¥{{ order.totalAmount.toFixed(2) }}</span>
                         </div>
                         <div class="order-actions">
-                            <el-button v-if="order.status === 'pending'" type="primary" size="mini"
+                            <el-button v-if="order.status === 'pending' && (!order.expiresAt || order.remainingTime > 0)" type="primary" size="mini"
                                 @click.stop="goToPayment(order.id)">
                                 继续支付
                             </el-button>
@@ -122,7 +122,7 @@ export default {
                 { value: 'paid', label: '已支付' },
                 { value: 'ticketed', label: '已出票' },
                 { value: 'completed', label: '已完成' },
-                { value: 'cancelled', label: '已取消' },
+                { value: 'canceled', label: '已取消' },
                 { value: 'refunded', label: '已退款' }
             ]
         };
@@ -206,7 +206,8 @@ export default {
                     ticketedAt: order.ticketed_at ? new Date(order.ticketed_at) : null,
                     completedAt: order.completed_at ? new Date(order.completed_at) : null,
                     totalAmount: parseFloat(order.total_amount || order.total_price || 0),
-                    remainingTime: order.remaining_time || 0,
+                    remainingTime: order.remaining_time ?? 0,
+                    expiresAt: order.expires_at,
                     passengers: [],
                     tickets: []
                 };
@@ -224,12 +225,18 @@ export default {
 
                 // 处理机票信息
                 if (order.tickets && Array.isArray(order.tickets)) {
-                    transformedOrder.tickets = order.tickets.map(ticket => ({
+                    // 改签后订单同时包含新旧票，列表只展示当前行程并按航班去重。
+                    const current = order.tickets.filter(t => t.status !== 'rescheduled');
+                    const active = current.filter(t => ['valid', 'used'].includes(t.status));
+                    const flights = new Map((active.length ? active : current).map(ticket => [
+                        ticket.flight_id ?? ticket.flight ?? ticket.flight_number, ticket
+                    ]));
+                    transformedOrder.tickets = Array.from(flights.values()).map(ticket => ({
                         id: ticket.id,
                         ticketNumber: ticket.ticket_number,
-                        passenger: transformedOrder.passengers.find(p => p.id === ticket.passenger_id) || {},
+                        passenger: transformedOrder.passengers.find(p => p.id === ticket.id) || { name: ticket.passenger_name },
                         flight: {
-                            id: ticket.flight_id,
+                            id: ticket.flight_id ?? ticket.flight,
                             flightNumber: ticket.flight_number || 'N/A',
                             airlineName: ticket.airline_name || '未知航空',
                             departureCity: ticket.departure_city || '',
@@ -281,7 +288,7 @@ export default {
                 'paid': '已支付',
                 'ticketed': '已出票',
                 'completed': '已完成',
-                'cancelled': '已取消',
+                'canceled': '已取消',
                 'refunded': '已退款'
             };
             return statusMap[status] || '未知状态';
@@ -293,7 +300,7 @@ export default {
                 'paid': 'status-paid',
                 'ticketed': 'status-ticketed',
                 'completed': 'status-completed',
-                'cancelled': 'status-cancelled',
+                'canceled': 'status-cancelled',
                 'refunded': 'status-refunded'
             };
             return classMap[status] || '';
@@ -317,24 +324,8 @@ export default {
             this.$router.push('/');
         },
 
-        getRemainingSeconds(order) {
-            // 优先使用后端返回的剩余时间
-            if (order.remainingTime && order.remainingTime > 0) {
-                return order.remainingTime;
-            }
-            
-            // 后备方案：本地计算（订单创建后30分钟内需支付）
-            if (!order || !order.createdAt) return 0;
-            
-            const createdAt = new Date(order.createdAt);
-            const now = new Date();
-            const paymentDeadline = new Date(createdAt.getTime() + 30 * 60 * 1000);
-            const remainingMs = paymentDeadline - now;
-            
-            return remainingMs > 0 ? Math.floor(remainingMs / 1000) : 0;
-        },
-
         handleOrderTimeout(order) {
+            order.remainingTime = 0;
             ElMessage.warning(`订单 ${order.orderNumber} 支付时间已过期`);
             // 刷新订单列表
             this.fetchOrders();

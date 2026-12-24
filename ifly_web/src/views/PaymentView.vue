@@ -35,7 +35,7 @@
                     </div>
                 </div>
 
-                <div class="payment-methods">
+                <div v-if="order.status === 'pending' && !order.expired" class="payment-methods">
                     <h3>选择支付方式</h3>
                     <el-radio-group v-model="paymentMethod">
                         <el-radio value="alipay">
@@ -59,7 +59,7 @@
                     </el-radio-group>
                 </div>
 
-                <div v-if="paymentMethod && !paymentSuccess" class="qr-code-section">
+                <div v-if="order.status === 'pending' && paymentMethod" class="qr-code-section">
                     <h3>请扫码完成支付</h3>
                     <div class="qr-code-container">
                         <img src="@/assets/qr.png" alt="支付二维码" class="qr-code" />
@@ -85,8 +85,8 @@
 
                 <div v-if="!paymentMethod && !paymentSuccess" class="actions">
                     <el-button @click="goBack">返回</el-button>
-                    <el-button type="primary" :disabled="!paymentMethod">
-                        确认支付
+                    <el-button v-if="order.status !== 'pending' || order.expired" type="primary" @click="goToOrderDetail">
+                        查看订单详情
                     </el-button>
                 </div>
             </div>
@@ -130,10 +130,11 @@ export default {
                 'paid': '已支付',
                 'ticketed': '已出票',
                 'completed': '已完成',
-                'cancelled': '已取消',
+                'canceled': '已取消',
                 'refunded': '已退款'
             };
 
+            if (this.order.status === 'pending' && this.order.expired) return '支付已超时';
             return statusMap[this.order.status] || '未知状态';
         },
         statusClass() {
@@ -144,7 +145,7 @@ export default {
                 'paid': 'status-paid',
                 'ticketed': 'status-ticketed',
                 'completed': 'status-completed',
-                'cancelled': 'status-cancelled',
+                'canceled': 'status-cancelled',
                 'refunded': 'status-refunded'
             };
 
@@ -168,6 +169,7 @@ export default {
                         id: data.id,
                         orderNumber: data.order_number,
                         totalAmount: parseFloat(data.total_amount || data.total_price || 0),
+                        expired: Boolean(data.expires_at && Number(data.remaining_time) <= 0),
                         status: data.status || 'pending'
                     };
                     this.isLoading = false;
@@ -179,43 +181,19 @@ export default {
                 });
         },
 
-        simulatePayment() {
+        async simulatePayment() {
+            if (this.isLoading || !this.order || this.paymentSuccess) return;
             this.isLoading = true;
-            console.log('尝试支付订单', this.order.id);
-
-            // 尝试方法1：更新订单状态
-            api.orders.updateStatus(this.order.id, { status: 'paid' })
-                .then(response => {
-                    console.log('支付成功 (方法1):', response);
-                    // 更新本地订单状态
-                    this.order.status = 'paid';
-                    this.paymentSuccess = true;
-                    this.$message.success('支付成功！');
-                })
-                .catch(error => {
-                    console.error('支付失败 (方法1):', error);
-
-                    // 尝试方法2：调用直接支付接口
-                    console.log('尝试备选支付方法...');
-                    return api.orders.pay(this.order.id, {
-                        payment_method: this.paymentMethod,
-                        amount: this.order.totalAmount
-                    })
-                        .then(response => {
-                            console.log('支付成功 (方法2):', response);
-                            // 更新本地订单状态
-                            this.order.status = 'paid';
-                            this.paymentSuccess = true;
-                            this.$message.success('支付成功！');
-                        })
-                        .catch(secondError => {
-                            console.error('备选支付方法也失败:', secondError);
-                            this.$message.error('支付失败，请稍后重试');
-                        });
-                })
-                .finally(() => {
-                    this.isLoading = false;
-                });
+            try {
+                await api.orders.pay(this.order.id, { payment_method: this.paymentMethod });
+                this.order.status = 'paid';
+                this.paymentSuccess = true;
+                this.$message.success('支付成功！');
+            } catch (error) {
+                this.$message.error(error.data?.detail || error.message || '支付失败，请稍后重试');
+            } finally {
+                this.isLoading = false;
+            }
         },
 
         goToOrderDetail() {

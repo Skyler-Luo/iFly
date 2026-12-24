@@ -134,7 +134,7 @@ class Command(BaseCommand):
             },
             {
                 'key': 'reschedule_fee_rate',
-                'value': '0.1',
+                'value': '0.05',
                 'description': '改签手续费率（0-1之间的小数）'
             },
             {

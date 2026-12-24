@@ -100,7 +100,7 @@ def create_refund_notification(user, order, refund_status, refund_amount=None):
     
     elif refund_status == 'completed':
         title = '退款完成通知'
-        amount_text = f'¥{refund_amount}' if refund_amount else ''
+        amount_text = f'¥{refund_amount}' if refund_amount is not None else ''
         message = f'您的订单 {order.order_number} 退款{amount_text}已完成，将在1-7个工作日内返回原支付账户。'
         return create_notification(user, title, message, 'refund')
     
@@ -140,7 +140,7 @@ def create_reschedule_notification(user, original_ticket, new_ticket, reschedule
         f'您的机票已成功改签。'
         f'原航班: {original_flight.flight_number} ({original_flight.departure_city}-{original_flight.arrival_city})，'
         f'新航班: {new_flight.flight_number} ({new_flight.departure_city}-{new_flight.arrival_city})，'
-        f'新座位: {new_ticket.seat_number}。'
+        f'新座位: {new_ticket.seat_number or "值机时选座"}。'
     )
     
     # 添加差价信息

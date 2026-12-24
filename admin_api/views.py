@@ -1,4 +1,5 @@
-from rest_framework import viewsets, status, filters
+from rest_framework import viewsets, status, filters, serializers
+from payments.services import cancel_order, change_order_status
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -11,6 +12,7 @@ from flight.serializers import FlightSerializer
 from accounts.serializers import UserSerializer
 from booking.serializers import OrderSerializer
 from core.services import SettingsService
+from core.serializers import BusinessRulesSerializer
 
 
 class AdminFlightViewSet(viewsets.ModelViewSet):
@@ -124,7 +126,7 @@ class AdminUserViewSet(viewsets.ModelViewSet):
         return Response({'status': 'notification sent'})
 
 
-class AdminOrderViewSet(viewsets.ModelViewSet):
+class AdminOrderViewSet(viewsets.ReadOnlyModelViewSet):
     """
     管理员订单管理API
     """
@@ -146,27 +148,18 @@ class AdminOrderViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=['patch'])
     def status(self, request, pk=None):
-        order = self.get_object()
-        status_value = request.data.get('status')
-        if status_value:
-            order.status = status_value
-            order.save()
-            return Response({'status': 'order status updated'})
-        return Response({'error': 'No status provided'}, status=status.HTTP_400_BAD_REQUEST)
-    
+        change_order_status(self.get_object(), request.data.get('status'))
+        return Response({'status': 'order status updated'})
+
     @action(detail=True, methods=['post'])
     def refund(self, request, pk=None):
         order = self.get_object()
-        amount = request.data.get('amount')
-        reason = request.data.get('reason')
-        
-        # 处理退款逻辑
-        order.status = 'refunded'
-        order.save()
-        
-        # 实际项目中应该有更完整的退款处理逻辑
+        amount = serializers.DecimalField(max_digits=10, decimal_places=2).run_validation(
+            request.data.get('amount', order.total_price)
+        )
+        cancel_order(order, refund=True, amount=amount)
         return Response({'status': 'refund processed'})
-    
+
     @action(detail=True, methods=['get'])
     def payment(self, request, pk=None):
         order = self.get_object()
@@ -244,7 +237,9 @@ class BusinessRulesView(APIView):
         
         更新业务规则设置
         """
-        result = SettingsService.update_business_rules(request.data, request.user)
+        serializer = BusinessRulesSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        SettingsService.update_business_rules(serializer.validated_data, request.user)
         return Response({'message': '业务规则已更新'})
 
 

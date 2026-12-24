@@ -399,7 +399,7 @@ export default {
             if (!confirm(`确定要为订单 ${order.orderNumber} 申请退款吗？`)) return;
             
             try {
-                await api.orders.updateStatus(order.id, { status: 'refunded' });
+                await api.admin.orders.refund(order.id, { amount: order.amount });
                 order.status = 'refunded';
                 this.$message.success('退款申请已提交');
             } catch (error) {

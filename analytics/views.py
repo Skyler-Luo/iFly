@@ -3,7 +3,7 @@ import random
 
 from django.db.models import Sum, Count, Avg, F
 from django.db.models.functions import TruncDay, TruncWeek, TruncMonth
-from django.utils.timezone import now
+from django.utils.timezone import localdate, make_aware, now
 from rest_framework import permissions
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -715,8 +715,14 @@ class UserAnalytics(APIView):
         # 用户年龄分布 - 从 Passenger.birth_date 计算真实年龄
         from accounts.models import Passenger
         
-        today = now().date()
-        
+        today = localdate()
+
+        def years_ago(years):
+            try:
+                return today.replace(year=today.year - years)
+            except ValueError:  # 闰日映射到非闰年的二月末
+                return today.replace(year=today.year - years, day=28)
+
         # 定义年龄区间
         age_ranges = [
             {'name': '18岁以下', 'min': 0, 'max': 18},
@@ -732,8 +738,8 @@ class UserAnalytics(APIView):
             # 计算出生日期范围
             # 年龄 >= min_age 意味着 birth_date <= today - min_age 年
             # 年龄 < max_age 意味着 birth_date > today - max_age 年
-            max_birth_date = today.replace(year=today.year - age_range['min'])
-            min_birth_date = today.replace(year=today.year - age_range['max'])
+            max_birth_date = years_ago(age_range['min'])
+            min_birth_date = years_ago(age_range['max'])
             
             count = Passenger.objects.filter(
                 birth_date__gt=min_birth_date,
@@ -745,40 +751,28 @@ class UserAnalytics(APIView):
                 'count': count
             })
         
-        # 用户增长趋势 - 从 User.date_joined 聚合计算真实数据
-        end_date = now().date()
-        start_date = end_date - datetime.timedelta(days=365)  # 过去一年
-        
-        # 按月聚合新用户数据
+        # 按本地月份分组，一次查询注册数，一次查询活跃数，再补齐空月份。
+        first_month = (today - datetime.timedelta(days=365)).replace(day=1)
+        start = make_aware(datetime.datetime.combine(first_month, datetime.time.min))
+
+        def monthly_counts(field):
+            groups = (User.objects.filter(**{field + '__gte': start})
+                      .annotate(month=TruncMonth(field))
+                      .values('month').annotate(total=Count('pk')).order_by())
+            return {row['month'].date(): row['total'] for row in groups}
+
+        new_users = monthly_counts('date_joined')
+        active_users = monthly_counts('last_login')
         user_growth = []
-        current_date = start_date.replace(day=1)  # 从开始月份的第一天开始
-        
-        while current_date <= end_date:
-            next_month = current_date.month + 1 if current_date.month < 12 else 1
-            next_month_year = current_date.year if current_date.month < 12 else current_date.year + 1
-            next_month_date = current_date.replace(year=next_month_year, month=next_month, day=1)
-            
-            # 当月新注册用户数
-            new_users = User.objects.filter(
-                date_joined__gte=current_date,
-                date_joined__lt=next_month_date
-            ).count()
-            
-            # 当月活跃用户数（基于 last_login 字段）
-            active_users = User.objects.filter(
-                last_login__gte=current_date,
-                last_login__lt=next_month_date
-            ).count()
-            
+        month = first_month
+        while month <= today:
             user_growth.append({
-                'month': current_date.strftime('%Y-%m'),
-                'new_users': new_users,
-                'active_users': active_users
+                'month': month.strftime('%Y-%m'),
+                'new_users': new_users.get(month, 0),
+                'active_users': active_users.get(month, 0),
             })
-            
-            # 移至下个月
-            current_date = next_month_date
-        
+            month = (month + datetime.timedelta(days=32)).replace(day=1)
+
         return Response({
             'age_distribution': age_distribution,
             'user_growth': user_growth
@@ -1360,8 +1354,6 @@ class PivotData(APIView):
     支持的维度:
     - city: 按城市聚合航班和收入数据
     - paymentMethod: 按支付方式聚合订单数据
-    - flight: 按航班聚合数据
-    - userType: 按用户类型聚合数据
     
     支持的指标:
     - revenue: 销售额
@@ -1372,7 +1364,7 @@ class PivotData(APIView):
     permission_classes = [permissions.IsAuthenticated]
     
     # 支持的维度列表
-    SUPPORTED_DIMENSIONS = ['city', 'paymentMethod', 'flight', 'userType']
+    SUPPORTED_DIMENSIONS = ['city', 'paymentMethod']
     
     def get(self, request):
         user = request.user
@@ -1396,11 +1388,7 @@ class PivotData(APIView):
             pivot_data = self._aggregate_by_city(metric)
         elif dimension == 'paymentMethod':
             pivot_data = self._aggregate_by_payment_method(metric)
-        elif dimension == 'flight':
-            pivot_data = self._aggregate_by_flight(metric)
-        elif dimension == 'userType':
-            pivot_data = self._aggregate_by_user_type(metric)
-        
+
         # 排序
         pivot_data.sort(key=lambda x: x['value'], reverse=True)
         
@@ -1546,115 +1534,6 @@ class PivotData(APIView):
         
         return pivot_data
     
-    def _aggregate_by_flight(self, metric):
-        """按航班维度聚合数据"""
-        # 获取有机票的航班
-        flights = Flight.objects.filter(tickets__isnull=False).distinct()[:20]  # 限制前20个
-        
-        pivot_data = []
-        total_value = 0
-        
-        for flight in flights:
-            flight_tickets = Ticket.objects.filter(flight=flight)
-            flight_label = f"{flight.flight_number} ({flight.departure_city}-{flight.arrival_city})"
-            
-            if metric == 'revenue':
-                value = flight_tickets.aggregate(total=Sum('price'))['total'] or 0
-                value = float(value)
-            elif metric == 'orders':
-                value = flight_tickets.values('order_id').distinct().count()
-            elif metric == 'averageValue':
-                order_ids = flight_tickets.values_list('order_id', flat=True).distinct()
-                avg_result = Order.objects.filter(id__in=order_ids, status='paid').aggregate(
-                    avg=Avg('total_price')
-                )
-                value = float(avg_result['avg']) if avg_result['avg'] else 0
-            elif metric == 'refundRate':
-                value = self._calculate_refund_rate(flight_tickets)
-            else:
-                value = 0
-            
-            total_value += value
-            
-            pivot_data.append({
-                'dimension': flight_label,
-                'value': round(value, 2) if metric in ['revenue', 'averageValue', 'refundRate'] else value,
-                'ticket_count': flight_tickets.count()
-            })
-        
-        # 计算百分比
-        for item in pivot_data:
-            if total_value > 0:
-                item['percentage'] = round(item['value'] / total_value * 100, 2)
-            else:
-                item['percentage'] = 0
-        
-        return pivot_data
-    
-    def _aggregate_by_user_type(self, metric):
-        """按用户类型维度聚合数据"""
-        # 用户类型定义：根据订单数量分类
-        # VIP: 订单数 >= 5
-        # 常客: 订单数 >= 2
-        # 新用户: 订单数 = 1
-        
-        user_types = [
-            {'name': 'VIP用户', 'min_orders': 5, 'max_orders': None},
-            {'name': '常客', 'min_orders': 2, 'max_orders': 4},
-            {'name': '新用户', 'min_orders': 1, 'max_orders': 1},
-        ]
-        
-        pivot_data = []
-        total_value = 0
-        
-        for user_type in user_types:
-            # 获取符合条件的用户
-            user_order_counts = Order.objects.filter(status='paid').values('user').annotate(
-                order_count=Count('id')
-            )
-            
-            if user_type['max_orders'] is None:
-                qualified_users = user_order_counts.filter(order_count__gte=user_type['min_orders'])
-            else:
-                qualified_users = user_order_counts.filter(
-                    order_count__gte=user_type['min_orders'],
-                    order_count__lte=user_type['max_orders']
-                )
-            
-            user_ids = [u['user'] for u in qualified_users]
-            type_orders = Order.objects.filter(user_id__in=user_ids, status='paid')
-            
-            if metric == 'revenue':
-                value = type_orders.aggregate(total=Sum('total_price'))['total'] or 0
-                value = float(value)
-            elif metric == 'orders':
-                value = type_orders.count()
-            elif metric == 'averageValue':
-                avg_result = type_orders.aggregate(avg=Avg('total_price'))
-                value = float(avg_result['avg']) if avg_result['avg'] else 0
-            elif metric == 'refundRate':
-                order_ids = type_orders.values_list('id', flat=True)
-                type_tickets = Ticket.objects.filter(order_id__in=order_ids)
-                value = self._calculate_refund_rate(type_tickets)
-            else:
-                value = 0
-            
-            total_value += value
-            
-            pivot_data.append({
-                'dimension': user_type['name'],
-                'value': round(value, 2) if metric in ['revenue', 'averageValue', 'refundRate'] else value,
-                'user_count': len(user_ids)
-            })
-        
-        # 计算百分比
-        for item in pivot_data:
-            if total_value > 0:
-                item['percentage'] = round(item['value'] / total_value * 100, 2)
-            else:
-                item['percentage'] = 0
-        
-        return pivot_data
 
 class RealtimeData(APIView):
     """实时数据监控接口"""

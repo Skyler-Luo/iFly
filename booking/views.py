@@ -1,4 +1,5 @@
 import logging
+from datetime import timedelta
 
 from django.db import transaction
 from django.utils import timezone
@@ -8,16 +9,20 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.exceptions import ValidationError
 
+from core.services import SettingsService
 from core.utils import mask_id_number
+from flight.models import Flight
+from flight.pricing import cabin_fare
 from flight.serializers import FlightSerializer
-from notifications.services import create_order_notification, create_refund_notification
+from payments.services import cancel_order, change_order_status, pay_order
 from .filters import OrderFilter, TicketFilter
 from .models import Order, Ticket
 from .serializers import OrderCreateSerializer, OrderSerializer, TicketSerializer
-from .services import ReschedulingService, TimeoutService, InventoryService
+from .services import InventoryService, ReschedulingService, TimeoutService
 
 
 class OrderViewSet(viewsets.ModelViewSet):
+    http_method_names = ['get', 'post', 'put', 'patch', 'head', 'options']
     queryset = Order.objects.all()
     permission_classes = [permissions.IsAuthenticated]
     filter_backends = [DjangoFilterBackend, filters.SearchFilter, filters.OrderingFilter]
@@ -83,84 +88,19 @@ class OrderViewSet(viewsets.ModelViewSet):
         serializer = self.get_serializer(queryset, many=True)
         return Response(serializer.data)
 
-    @action(detail=True, methods=['patch', 'put'], permission_classes=[permissions.IsAuthenticated])
+    @action(detail=True, methods=['patch', 'put'], permission_classes=[permissions.IsAdminUser])
     def status(self, request, pk=None):
-        """
-        更新订单状态
-        """
-        order = self.get_object()
-        status_data = request.data.get('status')
-        
-        if not status_data:
-            return Response({'detail': '状态字段必须提供'}, status=status.HTTP_400_BAD_REQUEST)
-            
-        # 检查状态值是否有效
-        valid_statuses = [choice[0] for choice in Order.ORDER_STATUS_CHOICES]
-        if status_data not in valid_statuses:
-            return Response({'detail': f'无效的状态值。有效值为: {", ".join(valid_statuses)}'}, 
-                            status=status.HTTP_400_BAD_REQUEST)
-        
-        # 根据状态更新相关时间字段
-        if status_data == 'paid' and order.status == 'pending':
-            order.paid_at = timezone.now()
-        
-        # 更新订单状态
-        order.status = status_data
-        order.save()
-        
-        # 创建通知
-        create_order_notification(order.user, order, status_data)
-        
-        # 返回更新后的订单数据
-        serializer = self.get_serializer(order)
-        return Response(serializer.data)
-
-    @action(detail=True, methods=['post'], permission_classes=[permissions.IsAuthenticated])
-    def pay(self, request, pk=None):
-        order = self.get_object()
-        if order.status != 'pending':
-            return Response({'detail': '订单状态不允许支付'}, status=status.HTTP_400_BAD_REQUEST)
-        order.status = 'paid'
-        order.paid_at = timezone.now()
-        order.save()
-        
-        # 创建支付成功通知
-        create_order_notification(order.user, order, 'paid')
-        
+        order = change_order_status(self.get_object(), request.data.get('status'))
         return Response(self.get_serializer(order).data)
 
-    @action(detail=True, methods=['post'], permission_classes=[permissions.IsAuthenticated])
+    @action(detail=True, methods=['post'])
+    def pay(self, request, pk=None):
+        order = pay_order(self.get_object(), request.data.get('payment_method'))
+        return Response(self.get_serializer(order).data)
+
+    @action(detail=True, methods=['post'])
     def cancel(self, request, pk=None):
-        order = self.get_object()
-        if order.status not in ['pending', 'paid']:
-            return Response({'detail': '订单状态不允许取消'}, status=status.HTTP_400_BAD_REQUEST)
-        
-        with transaction.atomic():
-            order.status = 'canceled'
-            order.save()
-            
-            # 退票并使用 InventoryService 释放座位
-            tickets = order.tickets.filter(status='valid')
-            
-            # 按航班分组统计需要释放的座位数
-            flight_seat_counts = {}
-            for ticket in tickets:
-                flight_id = ticket.flight_id
-                if flight_id not in flight_seat_counts:
-                    flight_seat_counts[flight_id] = 0
-                flight_seat_counts[flight_id] += 1
-                ticket.status = 'refunded'
-                ticket.save()
-            
-            # 使用 InventoryService 释放座位（原子性操作）
-            from flight.models import Flight
-            for flight_id, count in flight_seat_counts.items():
-                flight = Flight.objects.get(pk=flight_id)
-                InventoryService.release_seats(flight, count)
-            
-        # 创建订单取消通知
-        create_order_notification(order.user, order, 'canceled')
-        
+        order = cancel_order(self.get_object())
         return Response(self.get_serializer(order).data)
 
     @action(detail=True, methods=['get'], url_path='remaining-time', permission_classes=[permissions.IsAuthenticated])
@@ -191,7 +131,7 @@ class OrderViewSet(viewsets.ModelViewSet):
                 'seconds': remaining_secs,
                 'formatted': f'{remaining_minutes:02d}:{remaining_secs:02d}',
             },
-            'is_expired': remaining_seconds == 0 and order.status == 'pending',
+            'is_expired': bool(order.status == 'pending' and order.expires_at and order.expires_at <= timezone.now()),
         })
 
 class TicketViewSet(viewsets.ReadOnlyModelViewSet):
@@ -289,7 +229,7 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
             )
         
         # 检查订单状态
-        if ticket.order.status != 'paid':
+        if ticket.order.status not in ('paid', 'completed'):
             return Response(
                 {'detail': '订单未支付，无法办理值机'},
                 status=status.HTTP_400_BAD_REQUEST
@@ -312,24 +252,31 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
     @action(detail=True, methods=['post'], permission_classes=[permissions.IsAuthenticated])
     def refund(self, request, pk=None):
         ticket = self.get_object()
-        if ticket.status != 'valid':
-            return Response({'detail': '机票不可退票'}, status=status.HTTP_400_BAD_REQUEST)
-        
-        with transaction.atomic():
-            # 更新机票状态
-            ticket.status = 'refunded'
-            ticket.save()
-            
-            # 使用 InventoryService 释放座位（原子性操作）
-            flight = ticket.flight
-            InventoryService.release_seats(flight, 1)
-            
-        # 创建退票通知
-        user = ticket.order.user
-        order = ticket.order
-        create_refund_notification(user, order, 'processing')
-        
+        cancel_order(ticket.order, refund=True, ticket_id=ticket.pk)
+        ticket.refresh_from_db()
         return Response(self.get_serializer(ticket).data)
+
+    @staticmethod
+    def _checkin_window(ticket):
+        if ticket.status != 'valid':
+            raise ValidationError({'detail': '机票状态不允许值机', 'status': ticket.status})
+        if ticket.checked_in:
+            raise ValidationError({'detail': '该机票已完成值机', 'checked_in': True})
+        if ticket.order.status not in ('paid', 'completed'):
+            raise ValidationError({'detail': '订单未支付，无法办理值机'})
+        if ticket.flight.status in ('canceled', 'departed'):
+            raise ValidationError({'detail': '航班已取消或起飞，无法办理值机'})
+        hours = SettingsService.get_business_rules()['checkin_hours_before']
+        opens = ticket.flight.departure_time - timedelta(hours=hours)
+        closes = ticket.flight.departure_time - timedelta(hours=1)
+        now = timezone.now()
+        if not opens <= now < closes:
+            raise ValidationError({
+                'detail': '值机尚未开放' if now < opens else '值机已关闭',
+                'checkin_open_time': opens.isoformat(),
+                'checkin_close_time': closes.isoformat(),
+            })
+        return opens, closes
 
     @action(detail=True, methods=['get'], permission_classes=[permissions.IsAuthenticated])
     def checkin_info(self, request, pk=None):
@@ -337,30 +284,12 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
         ticket = self.get_object()
         flight = ticket.flight
         
-        # 检查机票状态
-        if ticket.status != 'valid':
-            return Response(
-                {'detail': '机票状态不允许值机', 'status': ticket.status},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-        
-        # 检查是否已值机
-        if ticket.checked_in:
-            return Response(
-                {'detail': '该机票已完成值机', 'checked_in': True},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-        
-        # 计算值机时间窗口（仅用于显示，不做强制限制）
-        import datetime
-        now = timezone.now()
-        checkin_open_time = flight.departure_time - datetime.timedelta(hours=24)
-        checkin_close_time = flight.departure_time - datetime.timedelta(hours=1)
-        
+        checkin_open_time, checkin_close_time = self._checkin_window(ticket)
+
         # 计算登机口和登机时间
         import random
         gate = f"{random.choice(['A', 'B', 'C', 'D'])}{random.randint(1, 30)}"
-        boarding_time = flight.departure_time - datetime.timedelta(minutes=30)
+        boarding_time = flight.departure_time - timedelta(minutes=30)
         
         # 获取机场信息
         from core.config.airport_data import get_airport_info
@@ -395,52 +324,41 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
         })
 
     @action(detail=True, methods=['post'], permission_classes=[permissions.IsAuthenticated])
+    @transaction.atomic
     def checkin(self, request, pk=None):
         """办理值机"""
-        import datetime
         import random
         import uuid
         
         from core.config.airport_data import get_airport_info
         
         ticket = self.get_object()
-        flight = ticket.flight
-        
-        # 检查机票状态
-        if ticket.status != 'valid':
+        order = Order.objects.select_for_update().get(pk=ticket.order_id)
+        ticket = Ticket.objects.select_for_update().get(pk=ticket.pk)
+        ticket.order = order
+        flight = Flight.objects.select_for_update().get(pk=ticket.flight_id)
+        ticket.flight = flight
+        self._checkin_window(ticket)
+        new_seat = request.data.get('seat_number') or ticket.seat_number
+        new_seat = InventoryService.normalize_seat(flight, new_seat)
+        # 检查座位是否可用
+        existing = Ticket.objects.filter(
+            flight=flight,
+            seat_number__iexact=new_seat,
+            status__in=['valid', 'used']
+        ).exclude(id=ticket.id).exists()
+
+        if existing:
             return Response(
-                {'detail': '机票状态不允许值机'},
+                {'detail': f'座位 {new_seat} 已被占用'},
                 status=status.HTTP_400_BAD_REQUEST
             )
-        
-        # 检查是否已值机
-        if ticket.checked_in:
-            return Response(
-                {'detail': '该机票已完成值机'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-        
-        # 获取新座位号（可选）
-        new_seat = request.data.get('seat_number')
-        if new_seat:
-            # 检查座位是否可用
-            existing = Ticket.objects.filter(
-                flight=flight,
-                seat_number=new_seat,
-                status='valid'
-            ).exclude(id=ticket.id).exists()
-            
-            if existing:
-                return Response(
-                    {'detail': f'座位 {new_seat} 已被占用'},
-                    status=status.HTTP_400_BAD_REQUEST
-                )
-            ticket.seat_number = new_seat
-        
+        ticket.seat_number = new_seat
+
         # 生成登机牌编号和登机口
         boarding_pass_number = f"BP{uuid.uuid4().hex[:8].upper()}"
         gate = f"{random.choice(['A', 'B', 'C', 'D'])}{random.randint(1, 30)}"
-        boarding_time = flight.departure_time - datetime.timedelta(minutes=30)
+        boarding_time = flight.departure_time - timedelta(minutes=30)
         
         # 标记为已值机并保存登机牌信息到数据库
         ticket.checked_in = True
@@ -485,7 +403,6 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
     @action(detail=True, methods=['get'], url_path='boarding-pass', permission_classes=[permissions.IsAuthenticated])
     def boarding_pass(self, request, pk=None):
         """获取已值机机票的登机牌信息"""
-        import datetime
         
         from core.config.airport_data import get_airport_info
         
@@ -493,6 +410,8 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
         flight = ticket.flight
         
         # 检查是否已值机
+        if ticket.status != 'valid' or ticket.order.status not in ('paid', 'completed'):
+            raise ValidationError({'detail': '该机票不可获取登机牌'})
         if not ticket.checked_in:
             return Response(
                 {'detail': '该机票尚未办理值机'},
@@ -507,7 +426,7 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
         cabin_class_display = ticket.get_cabin_class_display()
         
         # 计算登机时间
-        boarding_time = flight.departure_time - datetime.timedelta(minutes=30)
+        boarding_time = flight.departure_time - timedelta(minutes=30)
         
         return Response({
             'boarding_pass': {
@@ -546,7 +465,10 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
         
         try:
             available_flights = ReschedulingService.get_available_flights(ticket)
-            serializer = FlightSerializer(available_flights, many=True)
+            flights = FlightSerializer(available_flights, many=True).data
+            for flight, data in zip(available_flights, flights):
+                data['duration'] = int((flight.arrival_time - flight.departure_time).total_seconds() / 60)
+                data['cabin_price'] = cabin_fare(flight, ticket.cabin_class)
             return Response({
                 'ticket_id': ticket.id,
                 'ticket_number': ticket.ticket_number,
@@ -558,12 +480,12 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
                     'departure_time': ticket.flight.departure_time,
                     'arrival_time': ticket.flight.arrival_time,
                 },
-                'available_flights': serializer.data,
-                'count': len(serializer.data)
+                'available_flights': flights,
+                'count': len(flights)
             })
         except ValidationError as e:
             return Response(
-                {'detail': e.detail.get('message', str(e)), 'code': e.detail.get('code', 'VALIDATION_ERROR')},
+                {'detail': e.detail.get('message', e.detail.get('detail', str(e))), 'code': e.detail.get('code', 'VALIDATION_ERROR')},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
@@ -582,7 +504,6 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
         
         返回改签差价信息，包括原票价、新票价、差价、手续费、需支付金额或可退金额。
         """
-        from flight.models import Flight
         
         ticket = self.get_object()
         
@@ -600,7 +521,7 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
         # 获取目标航班
         try:
             target_flight = Flight.objects.get(pk=target_flight_id)
-        except Flight.DoesNotExist:
+        except (Flight.DoesNotExist, ValueError, TypeError, OverflowError):
             return Response(
                 {'detail': '目标航班不存在', 'code': 'TARGET_FLIGHT_NOT_FOUND'},
                 status=status.HTTP_404_NOT_FOUND
@@ -608,7 +529,7 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
         
         # 验证舱位等级
         valid_cabin_classes = ['economy', 'business', 'first']
-        if target_cabin_class and target_cabin_class not in valid_cabin_classes:
+        if target_cabin_class is not None and target_cabin_class not in valid_cabin_classes:
             return Response(
                 {'detail': f'无效的舱位等级，有效值为: {", ".join(valid_cabin_classes)}', 'code': 'INVALID_CABIN_CLASS'},
                 status=status.HTTP_400_BAD_REQUEST
@@ -616,7 +537,7 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
         
         try:
             # 先验证机票是否可改签
-            ReschedulingService.get_available_flights(ticket)
+            ReschedulingService.validate_target(ticket, target_flight)
             
             # 计算改签费用
             fee_info = ReschedulingService.calculate_reschedule_fee(
@@ -665,11 +586,12 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
             })
         except ValidationError as e:
             return Response(
-                {'detail': e.detail.get('message', str(e)), 'code': e.detail.get('code', 'VALIDATION_ERROR')},
+                {'detail': e.detail.get('message', e.detail.get('detail', str(e))), 'code': e.detail.get('code', 'VALIDATION_ERROR')},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
     @action(detail=True, methods=['post'], url_path='reschedule', permission_classes=[permissions.IsAuthenticated])
+    @transaction.atomic
     def reschedule(self, request, pk=None):
         """
         执行改签操作。
@@ -679,13 +601,12 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
         请求体:
         {
             "target_flight_id": int,       # 目标航班 ID（必填）
-            "target_seat": string,         # 目标座位号（必填）
+            "target_seat": string,         # 目标座位号（可选）
             "target_cabin_class": string   # 目标舱位（可选，默认与原机票相同）
         }
         
         执行改签操作，将原机票改签到目标航班的指定座位。
         """
-        from flight.models import Flight
         from .serializers import RescheduleLogSerializer
         from .models import RescheduleLog
         
@@ -703,17 +624,16 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST
             )
         
-        # 验证目标座位号
-        if not target_seat:
-            return Response(
-                {'detail': '目标座位号必须提供', 'code': 'MISSING_TARGET_SEAT'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-        
+        # 和新预订一样，可以在值机时再选座。
+        if target_seat is not None:
+            if not isinstance(target_seat, str) or not target_seat.strip() or len(target_seat) > 10:
+                raise ValidationError({'detail': '目标座位号无效'})
+            target_seat = target_seat.strip().upper()
+
         # 获取目标航班
         try:
             target_flight = Flight.objects.get(pk=target_flight_id)
-        except Flight.DoesNotExist:
+        except (Flight.DoesNotExist, ValueError, TypeError, OverflowError):
             return Response(
                 {'detail': '目标航班不存在', 'code': 'TARGET_FLIGHT_NOT_FOUND'},
                 status=status.HTTP_404_NOT_FOUND
@@ -721,7 +641,7 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
         
         # 验证舱位等级
         valid_cabin_classes = ['economy', 'business', 'first']
-        if target_cabin_class and target_cabin_class not in valid_cabin_classes:
+        if target_cabin_class is not None and target_cabin_class not in valid_cabin_classes:
             return Response(
                 {'detail': f'无效的舱位等级，有效值为: {", ".join(valid_cabin_classes)}', 'code': 'INVALID_CABIN_CLASS'},
                 status=status.HTTP_400_BAD_REQUEST
@@ -733,32 +653,16 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
                 ticket, target_flight, target_seat, target_cabin_class
             )
             
+            ticket.refresh_from_db()
             # 获取改签记录
             reschedule_log = RescheduleLog.objects.filter(
                 original_ticket=ticket,
                 new_ticket=new_ticket
             ).first()
             
-            # 舱位显示名称映射
-            cabin_class_display = {
-                'economy': '经济舱',
-                'business': '商务舱',
-                'first': '头等舱'
-            }
-            
-            # 发送改签通知
-            try:
-                from notifications.services import create_reschedule_notification
-                create_reschedule_notification(
-                    ticket.order.user,
-                    ticket.order,
-                    ticket,
-                    new_ticket
-                )
-            except Exception:
-                # 通知发送失败不影响改签结果
-                pass
-            
+            from notifications.services import create_reschedule_notification
+            create_reschedule_notification(ticket.order.user, ticket, new_ticket, reschedule_log)
+
             return Response({
                 'success': True,
                 'message': '改签成功',
@@ -780,7 +684,7 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
                     'arrival_time': new_ticket.flight.arrival_time,
                     'seat_number': new_ticket.seat_number,
                     'cabin_class': new_ticket.cabin_class,
-                    'cabin_class_display': cabin_class_display.get(new_ticket.cabin_class, new_ticket.cabin_class),
+                    'cabin_class_display': new_ticket.get_cabin_class_display(),
                     'price': str(new_ticket.price),
                     'passenger_name': new_ticket.passenger_name,
                 },
@@ -788,6 +692,6 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
             }, status=status.HTTP_200_OK)
         except ValidationError as e:
             return Response(
-                {'detail': e.detail.get('message', str(e)), 'code': e.detail.get('code', 'VALIDATION_ERROR')},
+                {'detail': e.detail.get('message', e.detail.get('detail', str(e))), 'code': e.detail.get('code', 'VALIDATION_ERROR')},
                 status=status.HTTP_400_BAD_REQUEST
             )

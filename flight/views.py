@@ -1,21 +1,25 @@
 """航班视图模块，提供航班查询、预订、管理等 API 接口。"""
 import logging
 from decimal import Decimal
+from django_filters.rest_framework import DjangoFilterBackend
+from rest_framework import serializers
 
 from rest_framework import viewsets, permissions, filters as drf_filters, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
 
 from booking.models import Ticket
+from booking.services import InventoryService
 from core.config.airport_data import get_airport_info, get_airline_info
 from .filters import FlightFilter
 from .models import Flight
+from .pricing import AIRPORT_FEE, FUEL_FEE, CABIN_MULTIPLIERS, cabin_fare
 from .serializers import FlightSerializer
 
 class FlightViewSet(viewsets.ModelViewSet):
-    queryset = Flight.objects.select_related().prefetch_related('ticket_set')
+    queryset = Flight.objects.all()
     serializer_class = FlightSerializer
-    filter_backends = [drf_filters.OrderingFilter, drf_filters.SearchFilter]
+    filter_backends = [DjangoFilterBackend, drf_filters.OrderingFilter, drf_filters.SearchFilter]
     filterset_class = FlightFilter
     search_fields = ['flight_number', 'departure_city', 'arrival_city', 'aircraft_type']
     ordering_fields = ['departure_time', 'arrival_time', 'price']
@@ -66,12 +70,15 @@ class FlightViewSet(viewsets.ModelViewSet):
             queryset = queryset.filter(arrival_city__icontains=arrival_city)
         if departure_date:
             # 假设格式为YYYY-MM-DD，查询当天所有航班
-            queryset = queryset.filter(departure_time__date=departure_date)
+            queryset = queryset.filter(departure_time__date=serializers.DateField().run_validation(departure_date))
         if min_price:
+            min_price = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=Decimal(0)).run_validation(min_price)
             queryset = queryset.filter(price__gte=min_price)
         if max_price:
+            max_price = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=Decimal(0)).run_validation(max_price)
             queryset = queryset.filter(price__lte=max_price)
         if available_seats:
+            available_seats = serializers.IntegerField(min_value=0, max_value=2147483647).run_validation(available_seats)
             queryset = queryset.filter(available_seats__gte=available_seats)
             
         # 默认按起飞时间排序
@@ -89,21 +96,16 @@ class FlightViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'])
     def book(self, request, pk=None):
         flight = self.get_object()
-        if flight.available_seats <= 0:
-            return Response({'detail': '无剩余座位'}, status=status.HTTP_400_BAD_REQUEST)
-        flight.available_seats -= 1
-        if flight.available_seats == 0:
-            flight.status = 'full'
-        flight.save()
+        if not InventoryService.reserve_seats(flight):
+            return Response({'detail': '航班不可预订或无剩余座位'}, status=status.HTTP_400_BAD_REQUEST)
+        flight.refresh_from_db()
         return Response(self.get_serializer(flight).data)
 
     @action(detail=True, methods=['post'])
     def cancel_seat(self, request, pk=None):
         flight = self.get_object()
-        flight.available_seats = min(flight.available_seats + 1, flight.capacity)
-        if flight.status == 'full' and flight.available_seats > 0:
-            flight.status = 'scheduled'
-        flight.save()
+        InventoryService.release_seats(flight)
+        flight.refresh_from_db()
         return Response(self.get_serializer(flight).data)
 
     @action(detail=True, methods=['post'])
@@ -195,7 +197,7 @@ class FlightViewSet(viewsets.ModelViewSet):
         per_row = flight.seats_per_row or 6  # 默认每排6个座位
         
         # 根据舱位类别确定座位范围
-        cabin_class = request.query_params.get('cabin_class', 'economy')
+        cabin_class = self._cabin_class(request)
         
         # 定义舱位对应的行范围
         cabin_row_ranges = {
@@ -212,10 +214,10 @@ class FlightViewSet(viewsets.ModelViewSet):
         
         # 获取已占用座位
         occupied_seats = []
-        tickets = Ticket.objects.filter(flight=flight, status='valid')
+        tickets = Ticket.objects.filter(flight=flight, status__in=['valid', 'used'])
         for ticket in tickets:
             if ticket.seat_number:
-                occupied_seats.append(ticket.seat_number)
+                occupied_seats.append(ticket.seat_number.upper())
                 
         # 构建座位图（仅包含指定舱位的行）
         seat_map = []
@@ -256,34 +258,30 @@ class FlightViewSet(viewsets.ModelViewSet):
         flight = self.get_object()
         base_price = flight.price
         
-        # 获取参数
-        passengers = int(request.query_params.get('passengers', 1))
-        cabin_class = request.query_params.get('cabin_class', 'economy')  # 默认经济舱
-        
-        # 根据舱位计算价格调整
-        cabin_multiplier = Decimal('1.0')  # 默认经济舱倍数
-        if cabin_class == 'business':
-            cabin_multiplier = Decimal('2.0')
-        elif cabin_class == 'first_class':
-            cabin_multiplier = Decimal('4.0')
-            
-        # 确保discount是Decimal类型
-        discount = Decimal(str(flight.discount))
-        
-        # 计算票价
-        fare_per_person = base_price * cabin_multiplier * discount
-        total_fare = fare_per_person * Decimal(str(passengers))
-        
+        passengers = serializers.IntegerField(min_value=1, max_value=2147483647).run_validation(
+            request.query_params.get('passengers', 1)
+        )
+        cabin_class = self._cabin_class(request)
+        fare_per_person = cabin_fare(flight, cabin_class)
+        total_fare = fare_per_person * passengers
+
         return Response({
             'base_price': base_price,
             'cabin_class': cabin_class,
-            'cabin_multiplier': cabin_multiplier,
-            'discount': discount,
+            'cabin_multiplier': CABIN_MULTIPLIERS[cabin_class],
+            'discount': flight.discount,
             'fare_per_person': fare_per_person,
             'passengers': passengers,
             'total_fare': total_fare,
             'currency': 'CNY'  # 假设使用人民币
         })
+
+    @staticmethod
+    def _cabin_class(request):
+        cabin = request.query_params.get('cabin_class', 'economy')
+        if cabin == 'first_class':
+            return 'first'
+        return serializers.ChoiceField(choices=CABIN_MULTIPLIERS).run_validation(cabin)
 
     @action(detail=True, methods=['get'])
     def booking_info(self, request, pk=None):
@@ -291,20 +289,13 @@ class FlightViewSet(viewsets.ModelViewSet):
         flight = self.get_object()
         
         # 获取参数
-        cabin_class = request.query_params.get('cabin_class', 'economy')
+        cabin_class = self._cabin_class(request)
         
         # 计算飞行时长（分钟）
         duration_minutes = int((flight.arrival_time - flight.departure_time).total_seconds() / 60)
         
-        # 计算对应舱位的票价
-        cabin_multiplier = 1.0
-        if cabin_class == 'business':
-            cabin_multiplier = 2.5
-        elif cabin_class == 'first':
-            cabin_multiplier = 4.0
-        
-        cabin_price = float(flight.price) * cabin_multiplier
-        
+        cabin_price = cabin_fare(flight, cabin_class)
+
         # 使用配置文件获取机场信息
         departure_info = get_airport_info(flight.departure_city)
         arrival_info = get_airport_info(flight.arrival_city)
@@ -358,6 +349,8 @@ class FlightViewSet(viewsets.ModelViewSet):
             'price': float(flight.price),
             'cabinPrice': cabin_price,
             'cabin_price': cabin_price,
+            'airport_fee': AIRPORT_FEE,
+            'fuel_fee': FUEL_FEE,
             'discount': float(flight.discount),
             
             # 座位信息

@@ -146,11 +146,11 @@
                 <span class="label">改签手续费:</span>
                 <span class="value">¥{{ feePreview.rescheduleFee.toFixed(2) }}</span>
               </div>
-              <div class="fee-row highlight" v-if="feePreview.priceDifference > 0">
-                <span class="label">需补差价:</span>
+              <div class="fee-row highlight" v-if="feePreview.totalToPay > 0">
+                <span class="label">需支付（含手续费）:</span>
                 <span class="value pay">¥{{ feePreview.totalToPay.toFixed(2) }}</span>
               </div>
-              <div class="fee-row highlight" v-else-if="feePreview.priceDifference < 0">
+              <div class="fee-row highlight" v-else-if="feePreview.refundAmount > 0">
                 <span class="label">可退金额:</span>
                 <span class="value refund">¥{{ feePreview.refundAmount.toFixed(2) }}</span>
               </div>
@@ -166,6 +166,7 @@
             <el-button 
               type="primary" 
               :loading="isRescheduling"
+              :disabled="isLoadingPreview || !feePreview"
               @click="executeReschedule"
             >
               确认改签
@@ -293,7 +294,7 @@ export default {
           departureTime: flight.departure_time,
           arrivalTime: flight.arrival_time,
           duration: flight.duration,
-          price: parseFloat(flight.economy_price || flight.price) || 0,
+          price: parseFloat(flight.cabin_price ?? flight.price) || 0,
           availableSeats: flight.available_seats
         }))
       } catch (err) {
@@ -311,13 +312,14 @@ export default {
     async goToPreview() {
       if (!this.selectedFlight) return
       
+      this.feePreview = null
       this.isLoadingPreview = true
       this.currentStep = 1
       this.error = null
       
       try {
         const response = await api.tickets.getReschedulePreview(this.ticketId, {
-          new_flight_id: this.selectedFlight.id
+          target_flight_id: this.selectedFlight.id
         })
         const data = response.data || response
         // 后端返回 { fee_info: { original_price, new_price, ... }, ... }
@@ -340,12 +342,13 @@ export default {
     },
 
     async executeReschedule() {
+      if (!this.feePreview || this.isLoadingPreview || this.isRescheduling) return
       this.isRescheduling = true
       this.error = null
       
       try {
         const response = await api.tickets.reschedule(this.ticketId, {
-          new_flight_id: this.selectedFlight.id
+          target_flight_id: this.selectedFlight.id
         })
         const data = response.data || response
         
@@ -353,7 +356,7 @@ export default {
           id: data.new_ticket?.id || data.id,
           ticketNumber: data.new_ticket?.ticket_number || data.ticket_number,
           flightNumber: data.new_ticket?.flight_number || this.selectedFlight.flightNumber,
-          seatNumber: data.new_ticket?.seat_number || data.seat_number || '--',
+          seatNumber: data.new_ticket?.seat_number || data.seat_number || '值机时选座',
           passengerName: data.new_ticket?.passenger_name || this.originalTicket?.passengerName
         }
         

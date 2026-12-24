@@ -365,17 +365,14 @@ class UserAnalyticsPropertyTest(HypothesisTestCase):
     def create_passenger_with_age(self, user, age):
         """创建指定年龄的乘客"""
         from accounts.models import Passenger
-        import datetime
-        
         unique_id = uuid.uuid4().hex[:8]
-        today = timezone.now().date()
-        birth_date = today.replace(year=today.year - age)
-        
-        # 生成唯一的身份证号
-        id_card = f'11010119{(today.year - age) % 100:02d}0101{unique_id[:4].upper()}'
-        # 确保身份证号长度为18位
-        id_card = id_card[:17] + 'X'
-        
+        today = timezone.localdate()
+        birth_date = today.replace(year=today.year - age, day=min(today.day, 28))
+
+        # 每个样例先清空乘客表，使用顺序号避免随机截断造成唯一键碰撞。
+        sequence = Passenger.objects.count() + 1
+        id_card = f'110101{birth_date:%Y%m%d}{sequence:03d}X'
+
         return Passenger.objects.create(
             user=user,
             name=f'测试乘客_{unique_id}',

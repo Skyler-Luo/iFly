@@ -1,16 +1,18 @@
 from datetime import timedelta
-from decimal import Decimal
 
 from django.db import transaction
 from django.utils import timezone
 from rest_framework import serializers
 
-
-from flight.models import Flight  # 导入航班模型
+from core.services import SettingsService
+from core.utils import mask_id_number
+from flight.models import Flight
+from flight.pricing import AIRPORT_FEE, FUEL_FEE, cabin_fare, refund_fee
 from .models import Order, Ticket
 from .services import TimeoutService, InventoryService
 
 class TicketSerializer(serializers.ModelSerializer):
+    passenger_id_number = serializers.SerializerMethodField()
     flight_number = serializers.SerializerMethodField()
     departure_city = serializers.SerializerMethodField()
     arrival_city = serializers.SerializerMethodField()
@@ -31,10 +33,26 @@ class TicketSerializer(serializers.ModelSerializer):
     passenger_info = serializers.SerializerMethodField()
     # 前端状态映射
     frontend_status = serializers.SerializerMethodField()
+    refund_fee = serializers.SerializerMethodField()
+    checkin_open_time = serializers.SerializerMethodField()
+
+    def _rules(self):
+        if 'business_rules' not in self.context:
+            self.context['business_rules'] = SettingsService.get_business_rules()
+        return self.context['business_rules']
+
+    def get_refund_fee(self, obj):
+        return refund_fee(obj.price, self._rules()['refund_fee_rate'])
+
+    def get_checkin_open_time(self, obj):
+        return obj.flight.departure_time - timedelta(hours=self._rules()['checkin_hours_before'])
 
     class Meta:
         model = Ticket
         fields = '__all__'
+
+    def get_passenger_id_number(self, obj):
+        return mask_id_number(obj.passenger_id_number)
 
     def get_flight_number(self, obj):
         return obj.flight.flight_number if obj.flight else None
@@ -140,10 +158,7 @@ class TicketSerializer(serializers.ModelSerializer):
 
     def get_passenger_info(self, obj):
         """获取乘客信息（前端嵌套格式）"""
-        # 对证件号码进行脱敏处理
-        id_card = obj.passenger_id_number
-        if id_card and len(id_card) > 8:
-            id_card = id_card[:4] + '*' * (len(id_card) - 8) + id_card[-4:]
+        id_card = mask_id_number(obj.passenger_id_number)
         return {
             'name': obj.passenger_name,
             'id_card': id_card,
@@ -164,7 +179,8 @@ class TicketSerializer(serializers.ModelSerializer):
                 if obj.flight.departure_time < timezone.now():
                     return 'EXPIRED'
             return 'UNUSED'
-        return 'UNUSED'
+        return obj.status.upper()
+
 
 class OrderSerializer(serializers.ModelSerializer):
     tickets = TicketSerializer(many=True, read_only=True)
@@ -180,6 +196,15 @@ class OrderSerializer(serializers.ModelSerializer):
     class Meta:
         model = Order
         fields = '__all__'
+        read_only_fields = ('user', 'total_price', 'payment_method', 'paid_at', 'expires_at')
+
+    def update(self, instance, validated_data):
+        # 修改联系人时只更新提交的字段，避免覆盖并发支付或取消的结果。
+        for field, value in validated_data.items():
+            setattr(instance, field, value)
+        if validated_data:
+            instance.save(update_fields=list(validated_data))
+        return instance
 
     def get_total_amount(self, obj):
         # 为了兼容前端，将total_price映射为total_amount
@@ -206,11 +231,7 @@ class OrderSerializer(serializers.ModelSerializer):
             # 使用证件号码作为唯一标识去重
             if ticket.passenger_id_number not in seen_ids:
                 seen_ids.add(ticket.passenger_id_number)
-                # 证件号码脱敏处理
-                id_number = ticket.passenger_id_number
-                if id_number and len(id_number) > 8:
-                    id_number = id_number[:4] + '*' * (len(id_number) - 8) + id_number[-4:]
-                
+                id_number = mask_id_number(ticket.passenger_id_number)
                 passengers.append({
                     'id': ticket.id,
                     'name': ticket.passenger_name,
@@ -248,7 +269,7 @@ class ContactInfoSerializer(serializers.Serializer):
     email = serializers.EmailField()
 
 class OrderCreateSerializer(serializers.ModelSerializer):
-    flight_id = serializers.IntegerField(write_only=True)
+    flight_id = serializers.IntegerField(min_value=1, max_value=2**63-1, write_only=True)
     cabin_class = serializers.ChoiceField(choices=['economy', 'business', 'first'], write_only=True)
     seat_numbers = serializers.ListField(
         child=serializers.CharField(max_length=10), 
@@ -256,10 +277,10 @@ class OrderCreateSerializer(serializers.ModelSerializer):
         required=False,  # 座位号现在是可选的，将在值机时分配
         default=list
     )
-    passengers = serializers.ListField(child=PassengerInfoSerializer(), write_only=True)
+    passengers = serializers.ListField(child=PassengerInfoSerializer(), allow_empty=False, write_only=True)
     contact_info = ContactInfoSerializer(write_only=True)
     payment_method = serializers.CharField(max_length=20, required=False, allow_blank=True)
-    total_price = serializers.DecimalField(max_digits=10, decimal_places=2)
+    total_price = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
 
     # 添加一个输出字段，返回订单编号
     order_number = serializers.CharField(read_only=True)
@@ -269,13 +290,13 @@ class OrderCreateSerializer(serializers.ModelSerializer):
         fields = ['flight_id', 'cabin_class', 'seat_numbers', 'passengers', 'contact_info',
                  'payment_method', 'total_price', 'order_number']
 
+    @transaction.atomic
     def create(self, validated_data):
         flight_id = validated_data.pop('flight_id')
         cabin_class = validated_data.pop('cabin_class')
         seat_numbers = validated_data.pop('seat_numbers', [])  # 座位号可选
         passengers_data = validated_data.pop('passengers')
         contact_info = validated_data.pop('contact_info')
-        total_price = validated_data.pop('total_price')
         payment_method = validated_data.pop('payment_method', None)
         # 将空字符串转换为 None
         if payment_method == '':
@@ -285,13 +306,13 @@ class OrderCreateSerializer(serializers.ModelSerializer):
 
         # 检查航班存在
         try:
-            flight = Flight.objects.get(id=flight_id)
+            flight = Flight.objects.select_for_update().get(id=flight_id)
         except Flight.DoesNotExist:
             raise serializers.ValidationError('航班不存在')
 
         # 检查航班是否已起飞或已取消
-        if flight.status in ['departed', 'canceled']:
-            raise serializers.ValidationError('该航班已起飞或已取消，无法预订')
+        if flight.status != 'scheduled':
+            raise serializers.ValidationError('该航班当前不可预订')
         
         # 检查航班起飞时间是否已过
         if flight.departure_time <= timezone.now():
@@ -301,62 +322,58 @@ class OrderCreateSerializer(serializers.ModelSerializer):
         if seat_numbers and len(seat_numbers) != len(passengers_data):
             raise serializers.ValidationError('座位数量必须与乘客数量一致')
 
-        with transaction.atomic():
-            # 如果提供了座位号，检查每个座位是否可用
-            if seat_numbers:
-                for seat_number in seat_numbers:
-                    if not InventoryService.check_seat_availability(flight, seat_number):
-                        raise serializers.ValidationError(f'座位{seat_number}已被占用')
-            
-            # 使用 InventoryService 预留座位（原子性操作，防止并发超售）
-            seat_count = len(passengers_data)
-            if not InventoryService.reserve_seats(flight, seat_count):
-                raise serializers.ValidationError('航班座位不足')
-            
-            # 计算支付截止时间（默认 30 分钟）
-            expires_at = timezone.now() + timedelta(
-                minutes=TimeoutService.ORDER_TIMEOUT_MINUTES
+        seat_numbers = [InventoryService.normalize_seat(flight, seat) for seat in seat_numbers]
+        if len(set(seat_numbers)) != len(seat_numbers):
+            raise serializers.ValidationError('座位号不能重复')
+        base_price = cabin_fare(flight, cabin_class)
+        total_price = (base_price + AIRPORT_FEE + FUEL_FEE) * len(passengers_data)
+        if base_price < 0 or total_price >= 100_000_000:
+            raise serializers.ValidationError('订单金额超出范围')
+
+        # 如果提供了座位号，检查每个座位是否可用
+        if seat_numbers:
+            for seat_number in seat_numbers:
+                if not InventoryService.check_seat_availability(flight, seat_number):
+                    raise serializers.ValidationError(f'座位{seat_number}已被占用')
+
+        # 使用 InventoryService 预留座位（原子性操作，防止并发超售）
+        seat_count = len(passengers_data)
+        if not InventoryService.reserve_seats(flight, seat_count):
+            raise serializers.ValidationError('航班座位不足')
+
+        # 计算支付截止时间（默认 30 分钟）
+        expires_at = timezone.now() + timedelta(
+            minutes=SettingsService.get_business_rules()['payment_timeout_minutes']
+        )
+
+        # 创建订单
+        order = Order.objects.create(
+            user=user,
+            total_price=total_price,
+            status='pending',
+            payment_method=payment_method,
+            contact_name=contact_info.get('name'),
+            contact_phone=contact_info.get('phone'),
+            contact_email=contact_info.get('email'),
+            expires_at=expires_at
+        )
+
+        # 创建机票（座位号可选，将在值机时分配）
+        for i, passenger_data in enumerate(passengers_data):
+            # 如果提供了座位号则使用，否则留空（值机时分配）
+            seat_number = seat_numbers[i] if seat_numbers and i < len(seat_numbers) else None
+
+            Ticket.objects.create(
+                order=order,
+                flight=flight,
+                passenger_name=passenger_data['name'],
+                passenger_id_type=passenger_data['id_type'],
+                passenger_id_number=passenger_data['id_number'],
+                seat_number=seat_number,  # 可以为空
+                cabin_class=cabin_class,
+                price=base_price,
+                status='valid'
             )
-            
-            # 创建订单
-            order = Order.objects.create(
-                user=user,
-                total_price=total_price,
-                status='pending',
-                payment_method=payment_method,
-                contact_name=contact_info.get('name'),
-                contact_phone=contact_info.get('phone'),
-                contact_email=contact_info.get('email'),
-                expires_at=expires_at
-            )
-
-            # 生成舱位价格
-            price_multiplier = Decimal('1.0')
-            if cabin_class == 'business':
-                price_multiplier = Decimal('2.5')
-            elif cabin_class == 'first':
-                price_multiplier = Decimal('4.0')
-
-            # 确保flight.discount也是Decimal类型
-            discount = Decimal(str(flight.discount))
-            base_price = flight.price * price_multiplier * discount
-
-            # 创建机票（座位号可选，将在值机时分配）
-            for i, passenger_data in enumerate(passengers_data):
-                # 如果提供了座位号则使用，否则留空（值机时分配）
-                seat_number = seat_numbers[i] if seat_numbers and i < len(seat_numbers) else None
-
-                Ticket.objects.create(
-                    order=order,
-                    flight=flight,
-                    passenger_name=passenger_data['name'],
-                    passenger_id_type=passenger_data['id_type'],
-                    passenger_id_number=passenger_data['id_number'],
-                    seat_number=seat_number,  # 可以为空
-                    cabin_class=cabin_class,
-                    price=base_price,
-                    status='valid'
-                )
 
         return order
 

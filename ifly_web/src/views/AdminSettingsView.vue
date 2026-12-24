@@ -111,7 +111,7 @@
           <el-form-item label="值机开放时间" prop="checkin_hours_before">
             <el-input-number
               v-model="businessRules.checkin_hours_before"
-              :min="1"
+              :min="2"
               :max="72"
               :step="1"
             />
@@ -221,7 +221,7 @@ export default {
       businessRules: {
         payment_timeout_minutes: 30,
         refund_fee_rate: 0.05,
-        reschedule_fee_rate: 0.1,
+        reschedule_fee_rate: 0.05,
         checkin_hours_before: 24
       },
       originalBusinessRules: null,

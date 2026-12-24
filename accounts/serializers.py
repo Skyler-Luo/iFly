@@ -46,6 +46,11 @@ class UserSerializer(serializers.ModelSerializer):
         return None
 
 
+class ProfileSerializer(UserSerializer):
+    class Meta(UserSerializer.Meta):
+        read_only_fields = [*UserSerializer.Meta.read_only_fields, 'role', 'is_active']
+
+
 class UserRegistrationSerializer(serializers.ModelSerializer):
     """用户注册序列化器。"""
 

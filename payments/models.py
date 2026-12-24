@@ -19,6 +19,7 @@ class Payment(models.Model):
     PAY_METHOD_CHOICES = [
         ('alipay', '支付宝'),
         ('wechat', '微信'),
+        ('creditcard', '信用卡'),
     ]
     PAY_STATUS_CHOICES = [
         ('pending', '待支付'),

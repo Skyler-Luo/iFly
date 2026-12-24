@@ -7,7 +7,6 @@ import base64
 import csv
 import io
 import logging
-import os
 
 from django.contrib.auth import authenticate
 from django.core.files.base import ContentFile
@@ -21,6 +20,7 @@ from rest_framework import (
 )
 from rest_framework.authtoken.models import Token
 from rest_framework.decorators import action
+from rest_framework.exceptions import ValidationError
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -31,6 +31,7 @@ from .models import Passenger, User
 from .permissions import IsAdminUser, IsOwnerOrAdmin, IsPassengerOwnerOrAdmin
 from .serializers import (
     PassengerSerializer,
+    ProfileSerializer,
     PasswordChangeSerializer,
     UserRegistrationSerializer,
     UserSerializer,
@@ -118,7 +119,7 @@ class UserLogoutView(APIView):
 class UserProfileView(generics.RetrieveUpdateAPIView):
     """用户个人信息视图。"""
 
-    serializer_class = UserSerializer
+    serializer_class = ProfileSerializer
     permission_classes = [IsAuthenticated, IsOwnerOrAdmin]
     parser_classes = [JSONParser, MultiPartParser, FormParser]
 
@@ -131,18 +132,6 @@ class UserProfileView(generics.RetrieveUpdateAPIView):
         context = super().get_serializer_context()
         context.update({"request": self.request})
         return context
-
-    def handle_exception(self, exc):
-        """处理异常，优化未授权错误的响应。"""
-        if isinstance(exc, permissions.exceptions.NotAuthenticated):
-            return Response(
-                {
-                    "error": "您需要登录才能访问此内容",
-                    "code": "not_authenticated"
-                },
-                status=status.HTTP_401_UNAUTHORIZED
-            )
-        return super().handle_exception(exc)
 
 
 class UserProfileUpdateView(generics.UpdateAPIView):
@@ -161,32 +150,21 @@ class UserProfileUpdateView(generics.UpdateAPIView):
         partial = kwargs.pop('partial', False)
         instance = self.get_object()
 
-        # 处理 base64 编码的头像
-        avatar_data = request.data.get('avatar')
-        if (avatar_data and isinstance(avatar_data, str)
-                and avatar_data.startswith('data:image')):
-            # 从 base64 字符串中提取文件格式和数据
-            format_str, imgstr = avatar_data.split(';base64,')
-            ext = format_str.split('/')[-1]
-
-            # 为头像生成文件名
-            avatar_filename = f"avatar_{instance.id}.{ext}"
-
-            # 删除旧头像
-            if instance.avatar:
-                if os.path.isfile(instance.avatar.path):
-                    os.remove(instance.avatar.path)
-
-            # 创建新头像文件
-            data = ContentFile(base64.b64decode(imgstr), name=avatar_filename)
-            instance.avatar = data
-            instance.save(update_fields=['avatar'])
-
-        # 创建一个不包含 avatar 的数据副本进行序列化
-        data_for_serializer = {}
-        for key, value in request.data.items():
-            if key != 'avatar':
-                data_for_serializer[key] = value
+        data_for_serializer = request.data.copy()
+        avatar = request.data.get('avatar')
+        if isinstance(avatar, str) and avatar.startswith('data:image/'):
+            try:
+                header, encoded = avatar.split(';base64,', 1)
+                extension = header.split('/', 1)[1].lower()
+                if extension not in ('png', 'jpg', 'jpeg', 'gif', 'webp'):
+                    raise ValueError
+                content = base64.b64decode(encoded, validate=True)
+            except ValueError as exc:
+                raise ValidationError({'avatar': '头像格式无效'}) from exc
+            data_for_serializer['avatar'] = ContentFile(content, name=f'avatar_{instance.pk}.{extension}')
+        elif isinstance(avatar, str):
+            # 表单可能原样提交当前头像 URL。
+            data_for_serializer.pop('avatar', None)
 
         serializer = self.get_serializer(
             instance, data=data_for_serializer, partial=partial
@@ -254,8 +232,8 @@ class PassengerViewSet(viewsets.ModelViewSet):
         """获取乘客查询集，管理员可查看所有，普通用户只能查看自己的。"""
         user = self.request.user
         if user.role == 'admin':
-            return Passenger.objects.all()
-        return Passenger.objects.filter(user=user)
+            return Passenger.objects.order_by('pk')
+        return Passenger.objects.filter(user=user).order_by('pk')
 
     def perform_create(self, serializer):
         """创建乘客时自动关联当前用户。"""

@@ -51,22 +51,14 @@ class SettingsService:
         Returns:
             dict: 包含所有业务规则的字典
         """
+        values = dict(SystemSettings.objects.filter(category='business').values_list('key', 'value'))
         return {
-            'payment_timeout_minutes': int(
-                SystemSettings.get_value('business', 'payment_timeout', '30')
-            ),
-            'refund_fee_rate': float(
-                SystemSettings.get_value('business', 'refund_fee_rate', '0.05')
-            ),
-            'reschedule_fee_rate': float(
-                SystemSettings.get_value('business', 'reschedule_fee_rate', '0.1')
-            ),
-            'checkin_hours_before': int(
-                SystemSettings.get_value('business', 'checkin_hours', '24')
-            ),
+            'payment_timeout_minutes': int(values.get('payment_timeout', '30')),
+            'refund_fee_rate': float(values.get('refund_fee_rate', '0.05')),
+            'reschedule_fee_rate': float(values.get('reschedule_fee_rate', '0.05')),
+            'checkin_hours_before': int(values.get('checkin_hours', '24')),
         }
 
-    
     @staticmethod
     def update_site_settings(data: dict, user=None) -> dict:
         """

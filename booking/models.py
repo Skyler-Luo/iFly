@@ -23,6 +23,7 @@ class Order(models.Model):
         ('paid', '已支付'),
         ('completed', '已完成'),
         ('canceled', '已取消'),
+        ('refunded', '已退款'),
     ]
 
     order_number = models.CharField(

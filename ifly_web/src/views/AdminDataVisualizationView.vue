@@ -144,7 +144,7 @@
 <script>
 import { defineComponent } from 'vue'
 import { ElMessage } from 'element-plus'
-import VChart from 'vue-echarts'
+import VChart from '@/components/charts'
 
 import api from '../services/api'
 

@@ -104,6 +104,10 @@
                             </div>
                         </div>
 
+                        <el-tag v-if="ticket.status === 'rescheduled'" type="info">已改签</el-tag>
+                        <el-tag v-else-if="ticket.status === 'refunded'" type="info">已退票</el-tag>
+                        <el-tag v-else-if="ticket.status === 'canceled'" type="info">已取消</el-tag>
+
                         <!-- 值机状态展示 -->
                         <div class="checkin-status" v-if="ticket.checkedIn">
                             <div class="checkin-badge">
@@ -191,7 +195,7 @@
                     <div class="payment-row">
                         <span class="label">支付状态:</span>
                         <span class="value" :class="order.paidAt ? 'success-text' : 'warning-text'">
-                            {{ order.paidAt ? '已支付' : '待支付' }}
+                            {{ orderStatusText }}
                         </span>
                     </div>
                     <div class="payment-row" v-if="order.status === 'pending' && remainingPaymentSeconds > 0">
@@ -229,7 +233,7 @@
                     </div>
                 </div>
 
-                <div class="payment-action" v-if="order.status === 'pending'">
+                <div class="payment-action" v-if="order.status === 'pending' && (!order.expiresAt || remainingPaymentSeconds > 0)">
                     <el-button type="primary" @click="goToPay">
                         立即支付 ¥{{ order.totalAmount.toFixed(2) }}
                     </el-button>
@@ -449,7 +453,7 @@ export default {
                 'paid': '已支付',
                 'ticketed': '已出票',
                 'completed': '已完成',
-                'cancelled': '已取消',
+                'canceled': '已取消',
                 'refunded': '已退款'
             };
 
@@ -463,7 +467,7 @@ export default {
                 'paid': 'status-paid',
                 'ticketed': 'status-ticketed',
                 'completed': 'status-completed',
-                'cancelled': 'status-cancelled',
+                'canceled': 'status-cancelled',
                 'refunded': 'status-refunded'
             };
 
@@ -484,7 +488,6 @@ export default {
             // 调用API获取订单详情
             api.orders.getDetail(orderId)
                 .then(response => {
-                    console.log('订单详情原始响应:', response);
                     const data = response.data || response;
 
                     try {
@@ -493,6 +496,7 @@ export default {
                             id: data.id,
                             orderNumber: data.order_number,
                             status: data.status,
+                            expiresAt: data.expires_at,
                             createdAt: new Date(data.created_at),
                             paidAt: data.paid_at ? new Date(data.paid_at) : null,
                             ticketedAt: data.ticketed_at ? new Date(data.ticketed_at) : null,
@@ -507,7 +511,6 @@ export default {
 
                         // 处理乘客信息
                         if (data.passengers && Array.isArray(data.passengers)) {
-                            console.log('乘客信息原始数据:', data.passengers);
                             order.passengers = data.passengers.map(passenger => ({
                                 id: passenger.id,
                                 name: passenger.name,
@@ -515,10 +518,8 @@ export default {
                                 idNumber: passenger.id_number,
                                 phone: passenger.phone
                             }));
-                            console.log('处理后的乘客数据:', order.passengers);
                         } else if (data.passenger_info && Array.isArray(data.passenger_info)) {
                             // 兼容另一种API格式，从passenger_info字段获取乘客信息
-                            console.log('从passenger_info获取乘客信息:', data.passenger_info);
                             order.passengers = data.passenger_info.map(passenger => ({
                                 id: passenger.id,
                                 name: passenger.name,
@@ -526,24 +527,20 @@ export default {
                                 idNumber: passenger.id_number || passenger.idNumber,
                                 phone: passenger.phone
                             }));
-                            console.log('处理后的乘客数据:', order.passengers);
                         } else {
                             // 如果没有直接的乘客信息，从机票中提取
                             if (data.tickets && Array.isArray(data.tickets) && data.tickets.length > 0) {
-                                console.log('从机票信息中提取乘客信息');
                                 const passengers = [];
 
                                 try {
                                     // 直接尝试通过控制台日志中的结构来提取乘客信息
                                     const firstTicket = data.tickets[0];
-                                    console.log('检查第一张机票数据结构:', firstTicket);
 
                                     // 特别处理我们在控制台看到的结构
                                     if (firstTicket &&
                                         typeof firstTicket.passenger_name === 'string' &&
                                         typeof firstTicket.passenger_id_number === 'string') {
 
-                                        console.log('检测到特定机票数据结构，直接创建乘客信息');
 
                                         data.tickets.forEach(ticket => {
                                             if (ticket.passenger_name && ticket.passenger_id_number) {
@@ -562,7 +559,6 @@ export default {
                                                 );
 
                                                 if (!exists) {
-                                                    console.log('添加乘客:', passenger);
                                                     passengers.push(passenger);
                                                 }
                                             }
@@ -570,7 +566,6 @@ export default {
 
                                         if (passengers.length > 0) {
                                             order.passengers = passengers;
-                                            console.log('直接创建的乘客信息:', order.passengers);
                                         }
                                     }
                                 } catch (extractError) {
@@ -610,9 +605,6 @@ export default {
                                                 }
                                             } else if (ticket.passenger_name || ticket.passenger_id_number) {
                                                 // 处理扁平结构的乘客信息字段
-                                                console.log('发现扁平结构的乘客字段:', ticket);
-                                                console.log('乘客姓名:', ticket.passenger_name);
-                                                console.log('证件号:', ticket.passenger_id_number);
                                                 const passenger = {
                                                     id: ticket.id || 0,
                                                     name: (ticket.passenger_name && ticket.passenger_name !== '') ? ticket.passenger_name : '未知乘客',
@@ -620,7 +612,6 @@ export default {
                                                     idNumber: (ticket.passenger_id_number && ticket.passenger_id_number !== '') ? ticket.passenger_id_number : '--',
                                                     phone: (ticket.passenger_phone && ticket.passenger_phone !== '') ? ticket.passenger_phone : ticket.phone || '--'
                                                 };
-                                                console.log('创建的乘客对象:', passenger);
                                                 // 避免添加重复乘客
                                                 passengers.push(passenger);
                                             }
@@ -630,7 +621,6 @@ export default {
                                     });
 
                                     order.passengers = passengers;
-                                    console.log('提取的乘客数据:', order.passengers);
                                 }
                             } else {
                                 console.warn('没有找到乘客数据或格式不正确:', data.passengers);
@@ -642,15 +632,13 @@ export default {
                         // 处理机票信息
                         try {
                             if (data.tickets && Array.isArray(data.tickets)) {
-                                console.log('解析机票数据:', data.tickets);
                                 order.tickets = data.tickets.map(ticket => {
                                     // 记录原始数据用于调试
-                                    console.log('单张机票数据:', ticket);
 
                                     try {
                                         // 创建默认航班信息，防止缺失字段导致的错误
                                         const defaultFlight = {
-                                            id: ticket.flight_id || ticket.flight?.id || 0,
+                                            id: ticket.flight_id || ticket.flight?.id || ticket.flight || 0,
                                             flightNumber: ticket.flight_number || ticket.flight?.flight_number || '未知航班',
                                             airlineName: ticket.airline_name || ticket.flight?.airline_name || '未知航空',
                                             airlineLogo: ticket.airline_logo || ticket.flight?.airline_logo || '',
@@ -662,9 +650,8 @@ export default {
                                                 ticket.flight?.departure_time ? new Date(ticket.flight.departure_time) : new Date(),
                                             arrivalTime: ticket.arrival_time ? new Date(ticket.arrival_time) :
                                                 ticket.flight?.arrival_time ? new Date(ticket.flight.arrival_time) : new Date(),
-                                            duration: ticket.duration ||
-                                                (ticket.arrival_time && ticket.departure_time) ?
-                                                Math.floor((new Date(ticket.arrival_time) - new Date(ticket.departure_time)) / (1000 * 60)) : 120,
+                                            duration: ticket.duration || (ticket.arrival_time && ticket.departure_time ?
+                                                Math.floor((new Date(ticket.arrival_time) - new Date(ticket.departure_time)) / (1000 * 60)) : 120),
                                             status: ticket.flight_status || ticket.flight?.status || 'scheduled'
                                         };
 
@@ -676,7 +663,7 @@ export default {
                                         return {
                                             id: ticket.id,
                                             ticketNumber: ticket.ticket_number,
-                                            passenger: order.passengers.find(p => p.id === ticket.passenger_id) ||
+                                            passenger: order.passengers.find(p => p.id === (ticket.passenger_id ?? ticket.id)) ||
                                                 // 针对扁平结构的机票数据，通过姓名和证件号匹配乘客
                                                 (ticket.passenger_name ?
                                                     order.passengers.find(p =>
@@ -694,6 +681,8 @@ export default {
                                             seatNumber: ticket.seat_number || '--',
                                             cabinClass: ticket.cabin_class || 'economy',
                                             price: parseFloat(ticket.price) || 0,
+                                            refundFee: Number(ticket.refund_fee ?? 0),
+                                            checkinOpenTime: ticket.checkin_open_time,
                                             status: ticket.status || 'valid',
                                             // 值机相关字段
                                             checkedIn: ticket.checked_in || false,
@@ -727,7 +716,6 @@ export default {
                                         };
                                     }
                                 });
-                                console.log('处理后的机票数据:', order.tickets);
                             } else {
                                 console.warn('没有找到机票数据或格式不正确');
                                 order.tickets = [];
@@ -757,7 +745,7 @@ export default {
                     
                     // 如果是待支付订单，获取剩余支付时间
                     if (this.order && this.order.status === 'pending') {
-                        this.fetchRemainingPaymentTime();
+                        this.remainingPaymentSeconds = Number(data.remaining_time ?? 0);
                     }
                 })
                 .catch(error => {
@@ -848,11 +836,12 @@ export default {
         getFlightStatusText(status) {
             const statusMap = {
                 'scheduled': '计划起飞',
+                'full': '已满座',
                 'boarding': '正在登机',
                 'departed': '已起飞',
                 'arrived': '已到达',
                 'delayed': '延误',
-                'cancelled': '已取消'
+                'canceled': '已取消'
             };
             return statusMap[status] || '未知状态';
         },
@@ -860,11 +849,12 @@ export default {
         getFlightStatusClass(status) {
             const classMap = {
                 'scheduled': 'status-normal',
+                'full': 'status-normal',
                 'boarding': 'status-normal',
                 'departed': 'status-success',
                 'arrived': 'status-success',
                 'delayed': 'status-warning',
-                'cancelled': 'status-danger'
+                'canceled': 'status-danger'
             };
             return classMap[status] || '';
         },
@@ -882,7 +872,7 @@ export default {
             if (!this.order || !ticket) return false;
 
             // 已支付、已出票且未退票的机票可以退票
-            return (this.order.status === 'paid' || this.order.status === 'ticketed') &&
+            return !ticket.checkedIn && ['paid', 'completed', 'ticketed'].includes(this.order.status) &&
                 ticket.status === 'valid';
         },
 
@@ -892,8 +882,10 @@ export default {
             // 已值机的机票不显示值机按钮
             if (ticket.checkedIn) return false;
 
-            // 已支付且机票有效的可以值机
-            return this.order.status === 'paid' &&
+            const hours = (new Date(ticket.flight?.departureTime) - Date.now()) / 3600000;
+            const open = ticket.checkinOpenTime ? Date.now() >= new Date(ticket.checkinOpenTime) : hours <= 24;
+            if (!(hours > 1 && open) || ['departed', 'canceled'].includes(ticket.flight?.status)) return false;
+            return ['paid', 'completed', 'ticketed'].includes(this.order.status) &&
                 ticket.status === 'valid';
         },
 
@@ -904,7 +896,7 @@ export default {
             if (ticket.status !== 'valid') return false;
 
             // 订单状态必须为已支付或已出票
-            if (this.order.status !== 'paid' && this.order.status !== 'ticketed') return false;
+            if (ticket.checkedIn || !['paid', 'completed', 'ticketed'].includes(this.order.status)) return false;
 
             // 航班起飞时间必须距当前超过2小时
             const departureTime = new Date(ticket.flight?.departureTime);
@@ -921,26 +913,8 @@ export default {
             });
         },
 
-        async fetchRemainingPaymentTime() {
-            try {
-                // 计算剩余支付时间（订单创建后30分钟内需支付）
-                const createdAt = new Date(this.order.createdAt);
-                const now = new Date();
-                const paymentDeadline = new Date(createdAt.getTime() + 30 * 60 * 1000); // 30分钟
-                const remainingMs = paymentDeadline - now;
-                
-                if (remainingMs > 0) {
-                    this.remainingPaymentSeconds = Math.floor(remainingMs / 1000);
-                } else {
-                    this.remainingPaymentSeconds = 0;
-                }
-            } catch (err) {
-                console.error('获取剩余支付时间失败:', err);
-                this.remainingPaymentSeconds = 0;
-            }
-        },
-
         handlePaymentTimeout() {
+            this.remainingPaymentSeconds = 0;
             ElMessage.warning('支付时间已过期，订单将自动取消');
             // 刷新订单详情
             this.fetchOrderDetail();
@@ -952,22 +926,7 @@ export default {
         },
 
         calculateRefundFee() {
-            if (!this.selectedTicket) return 0;
-
-            // 模拟退票手续费计算逻辑
-            const departureTime = new Date(this.selectedTicket.flight.departureTime);
-            const now = new Date();
-            const diffHours = (departureTime - now) / (1000 * 60 * 60);
-
-            if (diffHours > 24 * 7) { // 提前7天，手续费5%
-                return this.selectedTicket.price * 0.05;
-            } else if (diffHours > 24 * 2) { // 提前2-7天，手续费20%
-                return this.selectedTicket.price * 0.2;
-            } else if (diffHours > 24) { // 提前1-2天，手续费30%
-                return this.selectedTicket.price * 0.3;
-            } else { // 起飞前24小时内，手续费50%
-                return this.selectedTicket.price * 0.5;
-            }
+            return this.selectedTicket?.refundFee ?? 0;
         },
 
         calculateRefundAmount() {

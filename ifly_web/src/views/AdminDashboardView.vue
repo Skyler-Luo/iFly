@@ -162,7 +162,7 @@
 
 <script>
 // 直接导入Vue-ECharts组件
-import VChart from 'vue-echarts'
+import VChart from '@/components/charts'
 import { Refresh, Promotion, User, Tickets, Coin, Top, Bottom } from '@element-plus/icons-vue'
 import api from '../services/api'
 

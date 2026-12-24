@@ -255,12 +255,18 @@ export default {
     async loadBoardingPass(ticketId) {
       try {
         const response = await api.tickets.getBoardingPass(ticketId)
-        if (response.boarding_pass) {
-          this.boardingPass = response.boarding_pass
-          this.showBoardingPass = true
+        const pass = response.boarding_pass
+        if (!pass?.boarding_pass_number) throw new Error('登机牌信息不完整')
+        this.ticket = {
+          ...pass, ticket_id: ticketId, checked_in: true, current_seat: pass.seat_number
         }
+        this.selectedSeat = pass.seat_number
+        this.boardingPass = pass
+        this.showBoardingPass = true
       } catch (err) {
-        this.error = '加载登机牌失败'
+        this.error = err.data?.detail || '加载登机牌失败'
+      } finally {
+        this.isLoading = false
       }
     },
 
@@ -275,6 +281,7 @@ export default {
         const seatToUse = this.selectedSeat || this.ticket.current_seat
         const response = await api.tickets.checkin(ticketId, { seat_number: seatToUse })
         if (response.success) {
+          this.ticket.checked_in = true
           this.boardingPass = response.boarding_pass
           this.showBoardingPass = true
           this.$message.success('值机成功！')

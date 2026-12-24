@@ -154,8 +154,8 @@ export default {
         calculateCabinPrice() {
             try {
                 // 优先使用API返回的舱位价格
-                if (this.flight && this.flight.cabin_price) {
-                    return Math.round(this.flight.cabin_price);
+                if (this.flight && this.flight.cabin_price != null) {
+                    return Number(this.flight.cabin_price);
                 }
 
                 // 尝试获取price字段

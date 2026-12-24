@@ -51,8 +51,8 @@
 import FlightFilters from '@/components/flights/FlightFilters.vue'
 import FlightCard from '@/components/flights/FlightCard.vue'
 import FlightListHeader from '@/components/flights/FlightListHeader.vue'
-import axios from 'axios'
-import { ref, onMounted } from 'vue'
+import api from '@/services/api'
+import { ref, onMounted, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 export default {
@@ -101,13 +101,10 @@ export default {
     if (route.query) {
       console.log('路由查询参数:', route.query);
 
-      // 如果查询参数为空，提供默认值用于测试
-      const hasValidParams = route.query.from && route.query.to;
-
       searchData.value = {
-        departureCity: route.query.from || (hasValidParams ? '' : '北京'),
-        arrivalCity: route.query.to || (hasValidParams ? '' : '上海'),
-        departureDate: route.query.date || '2025-06-27',
+        departureCity: route.query.from || '北京',
+        arrivalCity: route.query.to || '上海',
+        departureDate: route.query.date || new Date(),
         returnDate: route.query.returnDate || null,
         passengerCount: parseInt(route.query.passengers) || 1,
         cabinClass: route.query.cabin || 'economy',
@@ -123,7 +120,15 @@ export default {
       isMobile.value = window.innerWidth < 768
     }
     checkDevice()
-    window.addEventListener('resize', checkDevice)
+
+
+    const selectedFare = flight => Number(flight.cabinFares?.[flight.selectedClass] ?? flight.price * flight.discount)
+    const resetPriceRange = () => {
+      const fares = flights.value.map(selectedFare)
+      minPrice.value = Math.floor(Math.min(...fares))
+      maxPrice.value = Math.max(minPrice.value + 1, Math.ceil(Math.max(...fares)))
+      filters.value.priceRange = [minPrice.value, maxPrice.value]
+    }
 
     // 加载航班数据
     const fetchFlights = async () => {
@@ -135,18 +140,12 @@ export default {
       console.log('开始获取航班数据...')
 
       try {
-        // 使用axios直接调用API
-        const response = await axios.get('http://127.0.0.1:8000/api/flights/search/', {
-          params: {
-            departure_city: searchData.value.departureCity,
-            arrival_city: searchData.value.arrivalCity,
-            departure_date: formatDateForAPI(searchData.value.departureDate) || '2025-06-27'
-          }
+        const responseData = await api.flights.search({
+          departure_city: searchData.value.departureCity,
+          arrival_city: searchData.value.arrivalCity,
+          departure_date: formatDateForAPI(searchData.value.departureDate),
+          available_seats: searchData.value.passengerCount
         })
-
-        console.log('API调用成功，获取到航班数据')
-
-        const responseData = response.data
 
         // 处理航班数据
         if (responseData && Array.isArray(responseData) && responseData.length > 0) {
@@ -162,7 +161,7 @@ export default {
             return {
               id: flight.id,
               flightNumber: flight.flight_number || flight.flightNumber,
-              airlineName: flight.airline_name || flight.airlineName,
+              airlineName: flight.airline_name || flight.airlineName || '未知航空',
               airlineCode: flight.airline_code || flight.airlineCode,
 
               departureCity: flight.departure_city || flight.departureCity,
@@ -175,28 +174,24 @@ export default {
               arrivalTime: arrivalTime,
               duration: flight.duration || timeDiff,
               price: flight.price,
-              discount: flight.discount || 1,
+              discount: flight.discount ?? 1,
+              cabinFares: flight.cabin_fares,
               availableSeats: flight.available_seats || flight.availableSeats || 0,
               aircraftType: flight.aircraft_type || flight.aircraftType,
               mealService: flight.meal_service ?? flight.mealService ?? false,
               baggageAllowance: flight.baggage_allowance ?? flight.baggageAllowance ?? 20,
-              businessAvailable: flight.business_available || flight.businessAvailable || false,
-              firstAvailable: flight.first_available || flight.firstAvailable || false,
-              selectedClass: 'economy',
+              businessAvailable: flight.business_available ?? flight.businessAvailable ?? (flight.cabin_fares?.business != null),
+              firstAvailable: flight.first_available ?? flight.firstAvailable ?? (flight.cabin_fares?.first != null),
+              selectedClass: searchData.value.cabinClass,
               showDetails: false,
-              directFlight: flight.direct_flight || flight.directFlight || true,
+              directFlight: flight.direct_flight ?? flight.directFlight ?? true,
               wifi: flight.wifi ?? false,
               powerOutlet: flight.power_outlet ?? flight.powerOutlet ?? false,
               entertainment: flight.entertainment ?? false
             }
           })
 
-          // 设置价格筛选器范围
-          if (flights.value.length > 0) {
-            minPrice.value = Math.min(...flights.value.map(f => Math.round(f.price * f.discount)))
-            maxPrice.value = Math.max(...flights.value.map(f => Math.round(f.price * f.discount)))
-            filters.value.priceRange = [minPrice.value, maxPrice.value]
-          }
+          resetPriceRange()
 
           // 获取可用的航空公司
           const airlines = [...new Set(flights.value.map(f => f.airlineName).filter(Boolean))]
@@ -213,7 +208,7 @@ export default {
           console.log('没有找到匹配的航班')
           flights.value = []
           filteredFlights.value = []
-          error.value = '没有找到匹配的航班。请尝试不同的搜索条件。'
+          error.value = null
         }
 
       } catch (err) {
@@ -236,7 +231,9 @@ export default {
     const formatDateForAPI = (dateStr) => {
       if (!dateStr) return ''
       const date = new Date(dateStr)
-      return date.toISOString().split('T')[0]  // 返回YYYY-MM-DD格式
+      if (typeof dateStr === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return dateStr
+      return [date.getFullYear(), date.getMonth() + 1, date.getDate()]
+        .map(value => String(value).padStart(2, '0')).join('-')
     }
 
     const formatTime = (date) => {
@@ -263,7 +260,7 @@ export default {
         const isTimeInRange = departureHour >= departureTimeRange[0] && departureHour <= departureTimeRange[1]
 
         // 按价格筛选
-        const actualPrice = Math.round(flight.price * flight.discount)
+        const actualPrice = selectedFare(flight)
         const isPriceInRange = actualPrice >= priceRange[0] && actualPrice <= priceRange[1]
 
         // 按航空公司筛选
@@ -297,7 +294,7 @@ export default {
           break
         case 'price':
           filteredFlights.value.sort((a, b) =>
-            (a.price * a.discount) - (b.price * b.discount)
+            selectedFare(a) - selectedFare(b)
           )
           break
         case 'departureTime':
@@ -319,7 +316,7 @@ export default {
       // 价格得分 (越低越好)
       const priceRange = maxPrice.value - minPrice.value
       const priceScore = priceRange > 0
-        ? 1 - ((flight.price * flight.discount - minPrice.value) / priceRange)
+        ? 1 - ((selectedFare(flight) - minPrice.value) / priceRange)
         : 0.5
 
       // 起飞时间合理性 (早上8-10点和下午3-5点最合理)
@@ -389,6 +386,7 @@ export default {
 
     const handleCabinChange = (flight, newClass) => {
       flight.selectedClass = newClass;
+      resetPriceRange()
       applyFilters();
     }
 
@@ -400,8 +398,10 @@ export default {
 
     // 在组件挂载时加载航班数据
     onMounted(() => {
-      fetchFlights();
-    });
+      window.addEventListener('resize', handleResize)
+      fetchFlights()
+    })
+    onUnmounted(() => window.removeEventListener('resize', handleResize))
 
     return {
       searchData,

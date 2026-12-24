@@ -62,3 +62,10 @@ class SimplePopularRouteSerializer(serializers.ModelSerializer):
         rep['from'] = rep.pop('from_name')
         rep['to'] = rep.pop('to_name')
         return rep
+
+class BusinessRulesSerializer(serializers.Serializer):
+    payment_timeout_minutes = serializers.IntegerField(min_value=1, max_value=120, required=False)
+    refund_fee_rate = serializers.FloatField(min_value=0, max_value=1, required=False)
+    reschedule_fee_rate = serializers.FloatField(min_value=0, max_value=1, required=False)
+    # 值机在起飞前一小时关闭，开放时间必须更早。
+    checkin_hours_before = serializers.IntegerField(min_value=2, max_value=72, required=False)

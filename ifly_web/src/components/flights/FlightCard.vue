@@ -46,8 +46,8 @@
 
             <div class="booking-info">
                 <div class="price-container">
-                    <div class="current-price">¥{{ Math.round(flight.price * flight.discount) }}</div>
-                    <div class="original-price" v-if="flight.discount < 1">¥{{ flight.price }}</div>
+                    <div class="current-price">¥{{ cabinPrice(selectedClass) }}</div>
+                    <div class="original-price" v-if="flight.discount < 1 && selectedClass === 'economy'">¥{{ flight.price }}</div>
                     <div class="discount" v-if="flight.discount < 1">{{ Math.round((1 - flight.discount) * 100) }}% 折扣
                     </div>
                 </div>
@@ -79,15 +79,15 @@
                 <el-radio-group v-model="selectedClass" class="cabin-options" @change="handleClassChange">
                     <el-radio value="economy" border>
                         经济舱
-                        <span class="cabin-price">¥{{ Math.round(flight.price * flight.discount) }}</span>
+                        <span class="cabin-price">¥{{ cabinPrice('economy') }}</span>
                     </el-radio>
                     <el-radio value="business" border v-if="flight.businessAvailable">
                         商务舱
-                        <span class="cabin-price">¥{{ Math.round(flight.price * flight.discount * 2.5) }}</span>
+                        <span class="cabin-price">¥{{ cabinPrice('business') }}</span>
                     </el-radio>
                     <el-radio value="first" border v-if="flight.firstAvailable">
                         头等舱
-                        <span class="cabin-price">¥{{ Math.round(flight.price * flight.discount * 4) }}</span>
+                        <span class="cabin-price">¥{{ cabinPrice('first') }}</span>
                     </el-radio>
                 </el-radio-group>
             </div>
@@ -136,6 +136,12 @@ export default {
         };
     },
     methods: {
+        cabinPrice(cabin) {
+            const multiplier = { economy: 1, business: 2.5, first: 4 }[cabin] || 1;
+            const amount = this.flight.cabinFares?.[cabin] ??
+                this.flight.price * this.flight.discount * multiplier;
+            return Number(amount).toFixed(2);
+        },
         formatTime(timestamp) {
             const date = new Date(timestamp);
             return date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });

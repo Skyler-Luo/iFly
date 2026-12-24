@@ -3,6 +3,8 @@
 
 本模块包含订单增强功能的核心业务逻辑服务，包括座位库存管理、订单超时处理和改签服务。
 """
+import re
+from math import ceil
 from datetime import timedelta
 from decimal import Decimal
 from typing import Dict, Any
@@ -12,7 +14,9 @@ from django.db.models import F, QuerySet
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
+from core.services import SettingsService
 from flight.models import Flight
+from flight.pricing import cabin_fare
 from booking.models import Order, Ticket, RescheduleLog
 
 
@@ -47,7 +51,8 @@ class InventoryService:
         locked_flight = Flight.objects.select_for_update().get(pk=flight.pk)
         
         # 检查是否有足够的可用座位
-        if locked_flight.available_seats < count:
+        if (locked_flight.available_seats < count or locked_flight.status != 'scheduled'
+                or locked_flight.departure_time <= timezone.now()):
             return False
         
         # 扣减可用座位数
@@ -97,6 +102,15 @@ class InventoryService:
         return True
     
     @staticmethod
+    def normalize_seat(flight, seat):
+        value = seat.strip().upper() if isinstance(seat, str) else ''
+        match = re.fullmatch(r'([1-9][0-9]{0,8})([A-Z])', value)
+        if (not match or int(match[1]) > (flight.seat_rows or 30)
+                or ord(match[2]) - ord('A') >= (flight.seats_per_row or 6)):
+            raise ValidationError({'detail': '请选择航班座位图中的有效座位', 'code': 'INVALID_SEAT'})
+        return value
+
+    @staticmethod
     def check_seat_availability(flight: Flight, seat_number: str) -> bool:
         """
         检查特定座位是否可用。
@@ -115,7 +129,7 @@ class InventoryService:
         # 检查该座位是否已被有效机票占用
         is_occupied = Ticket.objects.filter(
             flight=flight,
-            seat_number=seat_number,
+            seat_number__iexact=seat_number,
             status__in=['valid', 'used']
         ).exists()
         
@@ -148,7 +162,6 @@ class TimeoutService:
     处理所有超时订单以及计算剩余支付时间。
     """
     
-    ORDER_TIMEOUT_MINUTES = 30
     
     @staticmethod
     def get_expired_orders():
@@ -162,7 +175,7 @@ class TimeoutService:
         return Order.objects.filter(
             status='pending',
             expires_at__isnull=False,
-            expires_at__lt=now
+            expires_at__lte=now
         )
     
     @staticmethod
@@ -180,21 +193,11 @@ class TimeoutService:
         Returns:
             是否取消成功
         """
-        # 检查订单状态是否为待支付
-        if order.status != 'pending':
-            return False
-        
-        # 检查订单是否已超时
-        if order.expires_at and order.expires_at > timezone.now():
-            return False
-        
-        # 使用 select_for_update 锁定订单记录
         locked_order = Order.objects.select_for_update().get(pk=order.pk)
-        
-        # 再次检查状态（防止并发）
-        if locked_order.status != 'pending':
+        if (locked_order.status != 'pending' or not locked_order.expires_at
+                or locked_order.expires_at > timezone.now()):
             return False
-        
+
         # 获取订单关联的所有有效机票
         tickets = Ticket.objects.filter(order=locked_order, status='valid')
         
@@ -217,6 +220,10 @@ class TimeoutService:
         # 更新订单状态为已取消
         locked_order.status = 'canceled'
         locked_order.save(update_fields=['status'])
+        from payments.models import Payment
+        Payment.objects.filter(order=locked_order, status='pending').update(
+            status='failed', updated_at=timezone.now()
+        )
         
         return True
     
@@ -285,7 +292,7 @@ class TimeoutService:
         
         # 计算剩余时间（秒）
         remaining = (order.expires_at - now).total_seconds()
-        return max(0, int(remaining))
+        return max(0, ceil(remaining))
 
 
 class ReschedulingService:
@@ -295,8 +302,6 @@ class ReschedulingService:
     处理机票改签的核心业务逻辑，包括获取可改签航班、计算改签费用和执行改签操作。
     """
     
-    # 改签手续费率（原票价的百分比）
-    RESCHEDULE_FEE_RATE = Decimal('0.05')
     # 起飞前最少改签时间（小时）
     MIN_HOURS_BEFORE_DEPARTURE = 2
     
@@ -317,7 +322,7 @@ class ReschedulingService:
             ValidationError: 当机票状态不允许改签时
         """
         # 检查机票状态是否允许改签
-        if ticket.status != 'valid':
+        if ticket.status != 'valid' or ticket.checked_in or ticket.order.status not in ('paid', 'completed'):
             raise ValidationError({
                 'code': 'RESCHEDULE_INVALID_STATUS',
                 'message': '机票状态不允许改签'
@@ -357,6 +362,15 @@ class ReschedulingService:
         return available_flights
     
     @staticmethod
+    def validate_target(ticket, target_flight):
+        candidates = ReschedulingService.get_available_flights(ticket)
+        if not candidates.filter(pk=target_flight.pk).exists():
+            raise ValidationError({
+                'code': 'INVALID_TARGET_FLIGHT',
+                'message': '请选择同航线且有余票的可改签航班',
+            })
+
+    @staticmethod
     def calculate_reschedule_fee(
         ticket: Ticket,
         target_flight: Flight,
@@ -386,39 +400,20 @@ class ReschedulingService:
         # 原票价
         original_price = ticket.price
         
-        # 计算新票价（根据舱位等级）
-        price_multiplier = Decimal('1.0')
-        if target_cabin_class == 'business':
-            price_multiplier = Decimal('2.5')
-        elif target_cabin_class == 'first':
-            price_multiplier = Decimal('4.0')
-        
-        # 确保 discount 是 Decimal 类型
-        discount = Decimal(str(target_flight.discount))
-        new_price = target_flight.price * price_multiplier * discount
-        
+        new_price = cabin_fare(target_flight, target_cabin_class)
+
         # 计算差价
         price_difference = new_price - original_price
         
         # 计算改签手续费（基于原票价）
-        reschedule_fee = original_price * ReschedulingService.RESCHEDULE_FEE_RATE
+        rate = SettingsService.get_business_rules()['reschedule_fee_rate']
+        reschedule_fee = original_price * Decimal(str(rate))
         reschedule_fee = reschedule_fee.quantize(Decimal('0.01'))
         
-        # 计算需支付金额或可退金额
-        if price_difference >= 0:
-            # 需补差价
-            total_to_pay = price_difference + reschedule_fee
-            refund_amount = Decimal('0.00')
-        else:
-            # 可退差价（扣除手续费）
-            total_to_pay = reschedule_fee
-            refund_amount = abs(price_difference) - reschedule_fee
-            if refund_amount < 0:
-                refund_amount = Decimal('0.00')
-                total_to_pay = reschedule_fee + price_difference  # 手续费减去可退差价
-                if total_to_pay < 0:
-                    total_to_pay = Decimal('0.00')
-        
+        net_amount = price_difference + reschedule_fee
+        total_to_pay = max(net_amount, Decimal('0.00'))
+        refund_amount = max(-net_amount, Decimal('0.00'))
+
         return {
             'original_price': original_price,
             'new_price': new_price.quantize(Decimal('0.01')),
@@ -433,7 +428,7 @@ class ReschedulingService:
     def execute_reschedule(
         ticket: Ticket,
         target_flight: Flight,
-        target_seat: str,
+        target_seat: str | None = None,
         target_cabin_class: str = None
     ) -> Ticket:
         """
@@ -451,89 +446,48 @@ class ReschedulingService:
         Raises:
             ValidationError: 改签条件不满足时
         """
-        if target_cabin_class is None:
-            target_cabin_class = ticket.cabin_class
-        
-        # 1. 验证原机票状态
-        if ticket.status != 'valid':
-            raise ValidationError({
-                'code': 'RESCHEDULE_INVALID_STATUS',
-                'message': '机票状态不允许改签'
-            })
-        
-        original_flight = ticket.flight
-        now = timezone.now()
-        
-        # 2. 检查原航班是否已起飞
-        if original_flight.departure_time <= now:
-            raise ValidationError({
-                'code': 'RESCHEDULE_FLIGHT_DEPARTED',
-                'message': '原航班已起飞，无法改签'
-            })
-        
-        # 3. 检查是否在起飞前 2 小时内
-        min_departure_time = now + timedelta(
-            hours=ReschedulingService.MIN_HOURS_BEFORE_DEPARTURE
-        )
-        if original_flight.departure_time <= min_departure_time:
-            raise ValidationError({
-                'code': 'RESCHEDULE_TIME_LIMIT',
-                'message': '起飞前2小时内不可改签'
-            })
-        
-        # 4. 检查目标航班是否已起飞
-        if target_flight.departure_time <= now:
-            raise ValidationError({
-                'code': 'RESCHEDULE_FLIGHT_DEPARTED',
-                'message': '目标航班已起飞'
-            })
-        
-        # 5. 检查目标航班座位可用性
-        if not InventoryService.check_seat_availability(target_flight, target_seat):
+        order = Order.objects.select_for_update().get(pk=ticket.order_id)
+        locked_ticket = Ticket.objects.select_for_update().get(pk=ticket.pk)
+        locked_ticket.order = order
+        # 始终按主键顺序锁定两架航班，避免相向改签时互相等待。
+        flights = {
+            f.pk: f for f in Flight.objects.select_for_update().filter(
+                pk__in=[locked_ticket.flight_id, target_flight.pk]
+            ).order_by('pk')
+        }
+        original_flight = flights[locked_ticket.flight_id]
+        locked_ticket.flight = original_flight
+        if target_flight.pk not in flights:
+            raise ValidationError({'code': 'TARGET_FLIGHT_NOT_FOUND', 'message': '目标航班不存在'})
+        target_flight = flights[target_flight.pk]
+        ReschedulingService.validate_target(locked_ticket, target_flight)
+        if target_seat is not None:
+            target_seat = InventoryService.normalize_seat(target_flight, target_seat)
+        if target_seat and not InventoryService.check_seat_availability(target_flight, target_seat):
             raise ValidationError({
                 'code': 'RESCHEDULE_SEAT_TAKEN',
                 'message': '目标座位已被占用'
             })
-        
-        # 6. 检查目标航班是否有可用座位
-        if target_flight.available_seats <= 0:
-            raise ValidationError({
-                'code': 'RESCHEDULE_NO_SEATS',
-                'message': '目标航班座位不足'
-            })
-        
-        # 7. 计算改签费用
+        target_cabin_class = target_cabin_class or locked_ticket.cabin_class
         fee_info = ReschedulingService.calculate_reschedule_fee(
-            ticket, target_flight, target_cabin_class
+            locked_ticket, target_flight, target_cabin_class
         )
-        
-        # 8. 锁定原机票记录
-        locked_ticket = Ticket.objects.select_for_update().get(pk=ticket.pk)
-        
-        # 再次检查状态（防止并发）
-        if locked_ticket.status != 'valid':
-            raise ValidationError({
-                'code': 'RESCHEDULE_INVALID_STATUS',
-                'message': '机票状态已变更，请刷新后重试'
-            })
-        
-        # 9. 释放原航班座位
+
+        # 释放原航班座位
         InventoryService.release_seats(original_flight, 1)
         
-        # 10. 预留目标航班座位
+        # 预留目标航班座位
         if not InventoryService.reserve_seats(target_flight, 1):
-            # 回滚原航班座位释放
-            InventoryService.reserve_seats(original_flight, 1)
             raise ValidationError({
                 'code': 'RESCHEDULE_NO_SEATS',
                 'message': '目标航班座位不足'
             })
         
-        # 11. 更新原机票状态为已改签
+        # 更新原机票状态为已改签
         locked_ticket.status = 'rescheduled'
         locked_ticket.save(update_fields=['status', 'updated_at'])
         
-        # 12. 创建新机票
+        # 创建新机票
         new_ticket = Ticket.objects.create(
             order=locked_ticket.order,
             flight=target_flight,
@@ -546,7 +500,7 @@ class ReschedulingService:
             status='valid'
         )
         
-        # 13. 创建改签记录
+        # 创建改签记录
         RescheduleLog.objects.create(
             original_ticket=locked_ticket,
             new_ticket=new_ticket,

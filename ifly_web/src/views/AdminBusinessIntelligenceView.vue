@@ -232,7 +232,7 @@
 </template>
 
 <script>
-import VChart from 'vue-echarts'
+import VChart from '@/components/charts'
 import api from '../services/api'
 import { ElMessage } from 'element-plus'
 

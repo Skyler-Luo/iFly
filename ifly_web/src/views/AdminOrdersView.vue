@@ -133,7 +133,7 @@
 
                     <div class="form-group">
                         <label>退款金额</label>
-                        <input type="number" v-model="refundAmount" :max="selectedOrder?.amount" min="0" step="0.01" />
+                        <input type="number" :value="refundAmount" readonly />
                     </div>
 
                     <div class="form-group">
@@ -297,7 +297,8 @@ export default {
                 pending: '待付款',
                 paid: '已付款',
                 completed: '已完成',
-                canceled: '已取消'
+                canceled: '已取消',
+                refunded: '已退款'
             };
             return statusMap[status] || status;
         },

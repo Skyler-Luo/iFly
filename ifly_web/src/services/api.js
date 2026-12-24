@@ -400,10 +400,10 @@ const api = {
 
       // 透视表
       getPivotData: data =>
-        apiClient.post('/analytics/pivot-data/', data),
+        apiClient.post('/analytics/pivot-table/', data),
       // 透视表导出 CSV
       exportPivotData: data =>
-        apiClient.post('/analytics/pivot-data/export/', data, {
+        apiClient.post('/analytics/pivot-table/export/', data, {
           responseType: 'blob'
         }),
 
