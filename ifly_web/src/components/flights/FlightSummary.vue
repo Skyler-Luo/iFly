@@ -53,7 +53,7 @@
             </div>
             <div class="detail-item">
                 <i class="el-icon-suitcase"></i>
-                <span>行李额度: {{ flight.baggage_allowance || flight.baggageAllowance || 20 }}kg</span>
+                <span>行李额度: {{ flight.baggage_allowance ?? flight.baggageAllowance ?? 20 }}kg</span>
             </div>
             <div class="detail-item" v-if="flight.meal_service || flight.mealService">
                 <i class="el-icon-food"></i>

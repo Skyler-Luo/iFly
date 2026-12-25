@@ -9,22 +9,26 @@
 
             <el-tabs v-model="activeTab" class="profile-tabs">
                 <el-tab-pane label="个人信息" name="info">
-                    <user-info-tab :user="user" @update-success="loadUserProfile" />
+                    <el-skeleton v-if="loading" animated :rows="5" />
+                    <user-info-tab v-else-if="user" :user="user" @update-success="profileSaved" />
+                    <el-empty v-else description="个人资料加载失败">
+                        <el-button @click="loadUserProfile">重新加载</el-button>
+                    </el-empty>
                 </el-tab-pane>
-                <el-tab-pane label="常用乘客" name="passengers">
+                <el-tab-pane label="常用乘客" name="passengers" lazy>
                     <passenger-list-tab />
                 </el-tab-pane>
-                <el-tab-pane label="我的订单" name="orders">
+                <el-tab-pane label="我的订单" name="orders" lazy>
                     <order-history-tab />
                 </el-tab-pane>
-                <el-tab-pane label="我的机票" name="tickets">
+                <el-tab-pane label="我的机票" name="tickets" lazy>
                     <ticket-list-tab />
                 </el-tab-pane>
-                <el-tab-pane label="消息中心" name="messages">
+                <el-tab-pane label="消息中心" name="messages" lazy>
                     <message-center-tab />
                 </el-tab-pane>
-                <el-tab-pane label="账户安全" name="security">
-                    <security-tab />
+                <el-tab-pane label="账户安全" name="security" lazy>
+                    <security-tab :user="user" @edit-phone="activeTab = 'info'" />
                 </el-tab-pane>
             </el-tabs>
         </el-card>
@@ -32,9 +36,8 @@
 </template>
 
 <script>
-import { ref, onMounted } from 'vue'
-import { useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import { ref, onMounted, computed } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import api from '@/services/api'
 import UserInfoTab from '@/components/profile/UserInfoTab.vue'
 import PassengerListTab from '@/components/profile/PassengerListTab.vue'
@@ -55,63 +58,35 @@ export default {
     },
     setup() {
         const router = useRouter()
-        const activeTab = ref('info')
-        const user = ref({})
-        const loading = ref(false)
+        const route = useRoute()
+        const tabs = ['info', 'passengers', 'orders', 'tickets', 'messages', 'security']
+        const activeTab = computed({
+            get: () => tabs.includes(route.query.tab) ? route.query.tab : 'info',
+            set: tab => router.replace({ query: { ...route.query, tab } })
+        })
+        const user = ref(null)
+        const loading = ref(true)
 
         const loadUserProfile = async () => {
             loading.value = true
-
             try {
-                const response = await api.auth.getProfile()
-                const data = response.data || response
-                user.value = {
-                    id: data.id,
-                    username: data.username,
-                    email: data.email,
-                    real_name: data.real_name || '',
-                    phone: data.phone || '',
-                    id_card: data.id_card || '',
-                    gender: data.gender || '',
-                    address: data.address || '',
-                    avatar: data.avatar || ''
-                }
-            } catch (error) {
-                console.error('获取用户信息失败:', error)
-                // 如果获取失败，尝试从本地存储获取
-                try {
-                    const userStr = localStorage.getItem('user')
-                    if (userStr) {
-                        user.value = JSON.parse(userStr)
-                    } else {
-                        ElMessage.error('获取用户信息失败，请重新登录')
-                        router.push('/login')
-                    }
-                } catch (e) {
-                    ElMessage.error('获取用户信息失败，请重新登录')
-                    router.push('/login')
-                }
+                user.value = await api.auth.getProfile()
+            } catch {
+                user.value = null
             } finally {
                 loading.value = false
             }
         }
 
-        onMounted(() => {
-            // 根据URL参数设置激活的标签
-            const tab = router.currentRoute.value.query.tab
-            if (tab && ['info', 'passengers', 'orders', 'tickets', 'messages', 'security'].includes(tab)) {
-                activeTab.value = tab
-            }
-
-            loadUserProfile()
-        })
-
-        return {
-            activeTab,
-            user,
-            loading,
-            loadUserProfile
+        const profileSaved = data => {
+            user.value = data
+            window.dispatchEvent(new CustomEvent('ifly-avatar-changed', {
+                detail: { id: data.id, avatar: data.avatar_url || data.avatar || '' }
+            }))
         }
+
+        onMounted(loadUserProfile)
+        return { activeTab, user, loading, loadUserProfile, profileSaved }
     }
 }
 </script>

@@ -79,6 +79,8 @@ def cancel_order(order, *, refund=False, amount=None, ticket_id=None):
     tickets = Ticket.objects.select_for_update().filter(order=order)
     if ticket_id is not None:
         tickets = tickets.filter(pk=ticket_id)
+    elif refund and tickets.filter(status='refunded').exists():
+        raise ValidationError({'detail': '订单已部分退票，请对剩余机票逐张办理退票'})
     if tickets.filter(status='used').exists() or tickets.filter(status='valid', checked_in=True).exists():
         raise ValidationError({'detail': '已使用或已值机的机票不可退票'})
     valid = tickets.filter(status='valid')

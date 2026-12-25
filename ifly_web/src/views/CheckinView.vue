@@ -66,7 +66,7 @@
           </div>
         </div>
         <div class="seat-area">
-          <checkin-seat-map
+          <checkin-seat-map ref="seatMap"
             :flight-id="ticket.flight_id"
             :current-seat="ticket.current_seat"
             :cabin-class="ticket.cabin_class"
@@ -183,7 +183,8 @@ export default {
       if (ticketId) {
         // 直接通过 ticketId 加载（从订单页面跳转）
         this.currentTicketId = ticketId
-        await this.loadCheckinInfo(ticketId)
+        if (query.boarding === '1') await this.loadBoardingPass(ticketId)
+        else await this.loadCheckinInfo(ticketId)
       } else if (query.ticketNo && query.idNumber) {
         // 通过票号和证件号搜索（从首页搜索跳转）
         await this.searchTicket(query)
@@ -287,14 +288,23 @@ export default {
           this.$message.success('值机成功！')
         }
       } catch (err) {
-        this.$message.error(err.data?.detail || '值机失败')
+        if (err.data?.checked_in) {
+          await this.loadBoardingPass(this.currentTicketId)
+        } else if (err.data?.code === 'SEAT_TAKEN') {
+          this.selectedSeat = null
+          await this.$refs.seatMap?.loadSeatMap()
+        }
       } finally {
         this.submitting = false
       }
     },
 
     printPass() { window.print() },
-    goBack() { this.$router.push('/orders') },
+    goBack() {
+      if (/^\/(admin\/flights\/\d+\/passengers|orders\/[^/]+)$/.test(window.history.state?.back)) {
+        this.$router.back()
+      } else this.$router.push('/orders')
+    },
 
     formatTime(dateStr) {
       if (!dateStr) return '--:--'

@@ -29,7 +29,9 @@
                         <el-button link icon="el-icon-back" @click="goBack">返回选择其他航班</el-button>
                     </div>
 
-                    <flight-summary :flight="flight" :cabin-class="cabinClass" />
+                    <flight-summary v-if="flight" :flight="flight" :cabin-class="cabinClass" />
+                    <el-alert v-if="isNextDisabled" :closable="false" type="warning" show-icon
+                        :title="flight ? '当前航班或舱位余票不足，请重新选择航班' : '无法加载航班，请重新选择航班'" />
 
                     <div class="section-action">
                         <el-button type="primary" @click="nextStep" :disabled="isNextDisabled">
@@ -78,7 +80,7 @@
                                     <div class="passenger-details">
                                         <div class="passenger-name">{{ passenger.name }}</div>
                                         <div class="passenger-id">{{ getIdTypeLabel(passenger.idType) }}: {{
-                                            passenger.idNumber }}</div>
+                                            mask(passenger.idNumber) }}</div>
                                     </div>
                                     <div class="passenger-note">座位将在值机时分配</div>
                                 </div>
@@ -124,20 +126,39 @@
 
                     <div class="booking-agreement">
                         <el-checkbox v-model="agreementChecked">我已阅读并同意</el-checkbox>
-                        <el-button link>《购票协议》</el-button>和
-                        <el-button link>《隐私政策》</el-button>
+                        <el-button link @click="terms = true">《服务条款》</el-button>和
+                        <el-button link @click="privacy = true">《隐私政策》</el-button>
                     </div>
 
                     <div class="section-action">
                         <el-button @click="prevStep"><i class="el-icon-arrow-left"></i> 返回</el-button>
                         <el-button type="primary" @click="submitOrder" :loading="isSubmitting"
-                            :disabled="!agreementChecked">
-                            提交订单并支付 ¥{{ totalPrice }}
+                            :disabled="!agreementChecked || isNextDisabled">
+                            提交订单 ¥{{ totalPrice }}
                         </el-button>
                     </div>
                 </div>
             </div>
         </div>
+
+        <TermsOfService v-model:visible="terms" />
+        <PrivacyPolicy v-model:visible="privacy" />
+        <el-dialog v-model="choosing" title="选择常用乘客" width="min(470px, 95vw)">
+            <div v-loading="loadingSaved" class="saved-list">
+                <p v-if="!loadingSaved && !saved.length">暂无常用乘客，可前往个人中心添加。</p>
+                <div v-for="row in saved" :key="row.id" class="saved-row">
+                    <strong>{{ row.name }}</strong>
+                    <el-button type="primary" link @click="pick(row, 'idcard')">
+                        身份证 {{ mask(row.id_card) }}
+                    </el-button>
+                    <el-button v-if="row.passport_number" type="primary" link @click="pick(row, 'passport')">
+                        护照 {{ mask(row.passport_number) }}
+                    </el-button>
+                </div>
+                <el-pagination v-if="savedTotal > 10" :total="savedTotal" :page-size="10" layout="prev, pager, next"
+                    :current-page="savedPage" @current-change="loadSaved" />
+            </div>
+        </el-dialog>
 
         <!-- 订单成功弹窗 -->
         <el-dialog title="订单创建成功" v-model="orderSuccessVisible" width="400px" :show-close="false"
@@ -149,7 +170,9 @@
                 <h2>订单创建成功</h2>
                 <p>您的订单号: {{ orderNumber }}</p>
                 <p>请前往支付页面完成付款</p>
+                <p v-if="returnQuery">去程与返程分别出票。支付后可继续预订返程。</p>
                 <div class="dialog-footer">
+                    <el-button v-if="returnQuery" @click="$router.push({ name: 'flights', query: returnQuery })">先选返程</el-button>
                     <el-button type="primary" @click="goToPayment">立即支付</el-button>
                     <el-button @click="goToOrderDetail">稍后支付</el-button>
                 </div>
@@ -162,827 +185,169 @@
 import FlightSummary from '@/components/flights/FlightSummary.vue'
 import PassengerList from '@/components/booking/PassengerList.vue'
 import ContactForm from '@/components/ContactForm.vue'
+import TermsOfService from '@/components/TermsOfService.vue'
+import PrivacyPolicy from '@/components/PrivacyPolicy.vue'
 import api from '@/services/api'
 import tokenManager from '@/utils/tokenManager'
+import { maskIdNumber } from '@/utils/idMasking'
+import { cabinNames, shanghaiTime } from '@/utils/flightDisplay'
+
+const blankPassenger = () => ({
+    name: '', gender: '', idType: 'idcard', idNumber: '', birthDate: '', phone: '', isComplete: false
+})
 
 export default {
     name: 'BookingView',
-    components: {
-        FlightSummary,
-        PassengerList,
-        ContactForm
-    },
-    data() {
-        return {
-            isLoading: true,
-            currentStep: 0,
-            flight: null,
-            cabinClass: '',
-            passengerCount: 0,
-            passengers: [],
-            activePassengers: [0],
-            contactInfo: {
-                name: '',
-                phone: '',
-                email: ''
-            },
-            paymentMethod: '',
-            agreementChecked: false,
-            isSubmitting: false,
-            orderSuccessVisible: false,
-            orderNumber: '',
-            selectedPassengerIds: [], // 存储选中的乘客ID
-
-            // 表单验证规则
-            passengerRules: {
-                name: [
-                    { required: true, message: '请输入乘客姓名', trigger: 'blur' },
-                    { min: 2, max: 20, message: '长度在 2 到 20 个字符', trigger: 'blur' }
-                ],
-                gender: [
-                    { required: true, message: '请选择性别', trigger: 'change' }
-                ],
-                idType: [
-                    { required: true, message: '请选择证件类型', trigger: 'change' }
-                ],
-                idNumber: [
-                    { required: true, message: '请输入证件号码', trigger: 'blur' },
-                    {
-                        validator: (rule, value, callback) => {
-                            this.validateIdNumber(rule, value, callback);
-                        },
-                        trigger: 'blur'
-                    }
-                ],
-                birthDate: [
-                    { required: true, message: '请选择出生日期', trigger: 'change' }
-                ],
-                phone: [
-                    { pattern: /^1[3-9]\d{9}$/, message: '请输入正确的手机号码', trigger: 'blur' }
-                ]
-            },
-            contactRules: {
-                name: [
-                    { required: true, message: '请输入联系人姓名', trigger: 'blur' }
-                ],
-                phone: [
-                    { required: true, message: '请输入联系电话', trigger: 'blur' },
-                    { pattern: /^1[3-9]\d{9}$/, message: '请输入正确的手机号码', trigger: 'blur' }
-                ],
-                email: [
-                    { required: true, message: '请输入电子邮箱', trigger: 'blur' },
-                    { type: 'email', message: '请输入正确的电子邮箱格式', trigger: 'blur' }
-                ]
-            }
-        };
-    },
+    components: { FlightSummary, PassengerList, ContactForm, TermsOfService, PrivacyPolicy },
+    data: () => ({
+        isLoading: true, currentStep: 0, flight: null, cabinClass: 'economy', passengerCount: 1,
+        passengers: [], contactInfo: { name: '', phone: '', email: '' },
+        agreementChecked: false, isSubmitting: false, orderSuccessVisible: false, orderNumber: '',
+        terms: false, privacy: false, choosing: false, chosenIndex: 0, loadingSaved: false,
+        saved: [], savedPage: 1, savedTotal: 0
+    }),
     computed: {
-        cabinLabel() {
-            const cabinMap = {
-                'economy': '经济舱',
-                'business': '商务舱',
-                'first': '头等舱'
-            };
-            return cabinMap[this.cabinClass] || '经济舱';
-        },
-        cabinPrice() {
-            if (!this.flight) return 0;
-            console.log('计算舱位价格:', this.flight);
-
-            return Number(this.flight.cabin_price);
-        },
+        cabinLabel() { return cabinNames[this.cabinClass] },
+        cabinPrice() { return Number(this.flight?.cabin_price ?? 0) },
         totalPrice() {
-            if (!this.flight) return '0.00';
-            const perPersonPrice = this.cabinPrice + this.flight.airport_fee + this.flight.fuel_fee;
-            return (perPersonPrice * this.passengerCount).toFixed(2);
+            if (!this.flight) return '0.00'
+            const cents = [this.cabinPrice, this.flight.airport_fee, this.flight.fuel_fee]
+                .reduce((sum, price) => sum + Math.round(Number(price) * 100), 0)
+            return (cents * this.passengerCount / 100).toFixed(2)
         },
-        hasSavedPassengers() {
-            // 检查是否有保存的乘客信息
-            return localStorage.getItem('savedPassengers') !== null;
-        },
+        hasSavedPassengers() { return tokenManager.isAuthenticated() },
         isNextDisabled() {
-            return !this.flight;
+            return !this.flight || this.flight.status !== 'scheduled' ||
+                this.flight.available_seats < this.passengerCount || new Date(this.flight.departure_time) <= new Date()
         },
-        canProceedToSeats() {
-            // 检查所有乘客信息是否已完成
-            return this.passengers.every(p => p.isComplete) && this.contactInfo.name && this.contactInfo.phone && this.contactInfo.email;
+        returnQuery() {
+            const date = this.$route.query.returnDate
+            if (!date || !this.flight) return null
+            return {
+                from: this.flight.arrival_city, to: this.flight.departure_city, date,
+                passengers: this.passengerCount, cabin: this.cabinClass, after: this.flight.arrival_time
+            }
         }
     },
-    created() {
-        this.initializeBooking();
-    },
-    mounted() {
-        // 检查是否有保存的预订状态（从登录页面返回）
-        this.restoreBookingState();
+    async created() {
+        const count = Number(this.$route.query.passengers)
+        this.passengerCount = Number.isInteger(count) && count > 0 && count <= 9 ? count : 1
+        this.cabinClass = this.$route.query.class || 'economy'
+        this.passengers = Array.from({ length: this.passengerCount }, blankPassenger)
+        try {
+            this.flight = await api.flights.getBookingInfo(this.$route.params.flightId, { cabin_class: this.cabinClass })
+            if (!this.isNextDisabled && tokenManager.isAuthenticated()) this.restoreBookingState()
+        } catch { /* 接口错误由页面和拦截器提示。 */ }
+        finally { this.isLoading = false }
     },
     methods: {
-        // 恢复保存的预订状态
+        mask: maskIdNumber,
+        formatDate: date => shanghaiTime(date).slice(0, 10),
+        formatTime: date => shanghaiTime(date).slice(11),
+        getIdTypeLabel: type => ({ idcard: '身份证', passport: '护照', military: '军官证' })[type],
         restoreBookingState() {
-            const savedState = sessionStorage.getItem('bookingState');
-            if (savedState) {
-                try {
-                    const state = JSON.parse(savedState);
-
-                    // 如果当前页面的航班ID与保存的状态一致，则恢复状态
-                    if (state.flightId === this.$route.params.flightId) {
-                        this.selectedSeats = state.selectedSeats || [];
-                        this.passengers = state.passengers || [];
-                        this.contactInfo = state.contactInfo || { name: '', phone: '', email: '' };
-                        this.paymentMethod = state.paymentMethod || 'alipay';
-
-                        // 恢复到最后一步
-                        if (this.selectedSeats.length > 0) {
-                            this.currentStep = 3; // 支付步骤
-                        }
-                    }
-
-                    // 清除保存的状态
-                    sessionStorage.removeItem('bookingState');
-                } catch (e) {
-                    console.error('恢复预订状态失败:', e);
-                    sessionStorage.removeItem('bookingState');
-                }
-            }
-        },
-
-        initializeBooking() {
-            // 从路由参数获取数据
-            const flightId = this.$route.params.flightId;
-            console.log('从URL参数中获取flightId:', flightId);
-            this.cabinClass = this.$route.query.class || 'economy';
-            this.passengerCount = parseInt(this.$route.query.passengers) || 1;
-
-            // 初始化乘客数组
-            this.passengers = Array.from({ length: this.passengerCount }, () => ({
-                name: '',
-                gender: '',
-                idType: 'idcard',
-                idNumber: '',
-                birthDate: '',
-                phone: '',
-                isComplete: false
-            }));
-
-            if (!flightId) {
-                console.error('航班ID未在URL参数中找到');
-                this.$message.error('无法加载航班信息，ID缺失');
-                this.isLoading = false;
-                return;
-            }
-
-            // 使用真实API获取航班数据
-            api.flights.getBookingInfo(flightId, { cabin_class: this.cabinClass })
-                .then(response => {
-                    console.log('航班详情原始响应:', response);
-
-                    // 确保response是有效对象
-                    if (!response) {
-                        throw new Error('航班数据返回为空');
-                    }
-
-                    // 检查是否需要从response.data中获取数据
-                    const data = response.data ? response.data : response;
-
-                    // 统一数据格式 (兼容snake_case和camelCase)
-                    this.flight = {
-                        id: data.id || flightId,
-                        flightNumber: data.flight_number || data.flightNumber || '未知航班',
-                        airlineName: data.airline_name || data.airlineName || '未知航空',
-                        airlineLogo: data.airline_logo || data.airlineLogo || '',
-                        departureCity: data.departure_city || data.departureCity || '出发城市',
-                        arrivalCity: data.arrival_city || data.arrivalCity || '到达城市',
-                        departureTime: data.departure_time || data.departureTime,
-                        arrivalTime: data.arrival_time || data.arrivalTime,
-                        duration: data.duration || 0,
-                        price: data.price || 0,
-                        cabinPrice: data.cabin_price ?? data.cabinPrice ?? data.price ?? 0,
-                        discount: data.discount ?? 1,
-                        availableSeats: data.available_seats || data.availableSeats || 0,
-                        aircraft: data.aircraft || '未知机型',
-                        airports: {
-                            departure: {
-                                code: (data.airports && data.airports.departure && data.airports.departure.code) || '',
-                                name: (data.airports && data.airports.departure && data.airports.departure.name) ||
-                                    `${data.departure_city || data.departureCity || ''}国际机场`
-                            },
-                            arrival: {
-                                code: (data.airports && data.airports.arrival && data.airports.arrival.code) || '',
-                                name: (data.airports && data.airports.arrival && data.airports.arrival.name) ||
-                                    `${data.arrival_city || data.arrivalCity || ''}国际机场`
-                            }
-                        },
-                        status: data.status || '准时',
-                        // 保留原始字段，确保兼容性
-                        flight_number: data.flight_number || data.flightNumber || '未知航班',
-                        airline_name: data.airline_name || data.airlineName || '未知航空',
-                        airline_logo: data.airline_logo || data.airlineLogo || '',
-                        departure_city: data.departure_city || data.departureCity || '出发城市',
-                        arrival_city: data.arrival_city || data.arrivalCity || '到达城市',
-                        departure_time: data.departure_time || data.departureTime,
-                        arrival_time: data.arrival_time || data.arrivalTime,
-                        available_seats: data.available_seats || data.availableSeats || 0,
-                        cabin_price: Number(data.cabin_price ?? data.cabinPrice ?? data.price ?? 0),
-                        airport_fee: Number(data.airport_fee ?? 50),
-                        fuel_fee: Number(data.fuel_fee ?? 30),
-                    };
-
-                    console.log('获取到航班数据，ID:', this.flight.id);
-                    console.log('处理后的航班数据:', this.flight);
-
-                    this.isLoading = false;
-                })
-                .catch(error => {
-                    console.error('获取航班数据失败', error);
-                    this.$message.error('获取航班数据失败，请稍后重试');
-                    this.isLoading = false;
-                });
-        },
-
-        formatDate(date) {
-            if (!date) return '未知日期';
+            const saved = sessionStorage.getItem('bookingState')
+            if (!saved) return
+            sessionStorage.removeItem('bookingState')
             try {
-                // 处理字符串格式的日期
-                if (typeof date === 'string') {
-                    const d = new Date(date);
-                    // 检查日期是否有效
-                    if (isNaN(d.getTime())) {
-                        return '未知日期';
-                    }
-                    return `${d.getFullYear()}-${(d.getMonth() + 1).toString().padStart(2, '0')}-${d.getDate().toString().padStart(2, '0')}`;
-                }
-
-                // 处理Date对象
-                if (date instanceof Date) {
-                    // 检查日期是否有效
-                    if (isNaN(date.getTime())) {
-                        return '未知日期';
-                    }
-                    return `${date.getFullYear()}-${(date.getMonth() + 1).toString().padStart(2, '0')}-${date.getDate().toString().padStart(2, '0')}`;
-                }
-
-                return '未知日期';
-            } catch (e) {
-                console.error('日期格式化错误:', e);
-                return '未知日期';
-            }
+                const state = JSON.parse(saved)
+                if (String(state.flightId) !== String(this.flight.id) || state.cabinClass !== this.cabinClass ||
+                    state.passengers?.length !== this.passengerCount || !state.contactInfo ||
+                    (state.userId && state.userId !== tokenManager.getUser()?.id)) return
+                this.passengers = state.passengers
+                this.contactInfo = state.contactInfo
+                this.currentStep = 2
+            } catch { /* 无效草稿不影响重新填写。 */ }
         },
-
-        formatTime(date) {
-            if (!date) return '--:--';
-            try {
-                const d = new Date(date);
-                // 检查日期是否有效
-                if (isNaN(d.getTime())) {
-                    return '--:--';
-                }
-                return `${d.getHours().toString().padStart(2, '0')}:${d.getMinutes().toString().padStart(2, '0')}`;
-            } catch (e) {
-                console.error('时间格式化错误:', e);
-                return '--:--';
-            }
+        saveDraft(userId) {
+            sessionStorage.setItem('bookingState', JSON.stringify({
+                flightId: this.flight.id, cabinClass: this.cabinClass, passengers: this.passengers,
+                contactInfo: this.contactInfo, userId
+            }))
         },
-
-        formatDuration(minutes) {
-            if (!minutes || isNaN(minutes)) return '0小时';
-            const hours = Math.floor(minutes / 60);
-            const mins = minutes % 60;
-            return `${hours}小时${mins > 0 ? ` ${mins}分钟` : ''}`;
-        },
-
-        getIdTypeLabel(idType) {
-            const idTypeMap = {
-                'idcard': '身份证',
-                'passport': '护照',
-                'military': '军官证'
-            };
-            return idTypeMap[idType] || '身份证';
-        },
-
-        validateIdNumber(rule, value, callback) {
-            if (!value) {
-                callback(new Error('请输入证件号码'));
-                return;
-            }
-
-            const passenger = this.passengers.find(p => p.idNumber === value);
-            const idType = passenger ? passenger.idType : '';
-
-            if (idType === 'idcard') {
-                // 简单的身份证号码验证
-                if (!/^\d{17}[\dXx]$/.test(value)) {
-                    callback(new Error('请输入正确的身份证号码'));
-                    return;
-                }
-            } else if (idType === 'passport') {
-                // 简单的护照号码验证
-                if (!/^[A-Z0-9]{6,9}$/.test(value)) {
-                    callback(new Error('请输入正确的护照号码'));
-                    return;
-                }
-            }
-
-            callback();
-        },
-
-        validateAndNextStep() {
-            const passengerValidation = this.$refs.passengerList.validateAllPassengers();
-            const contactValidation = this.$refs.contactForm.validate();
-
-            Promise.all([passengerValidation, contactValidation])
-                .then(([passengersValid, contactData]) => {
-                    if (passengersValid) {
-                        this.contactInfo = contactData;
-                        this.nextStep();
-                    } else {
-                        this.$message.error('请完成所有乘客信息');
-                    }
-                })
-                .catch(error => {
-                    this.$message.error(error || '请完成所有必填信息');
-                });
-        },
-
         updatePassenger(passenger, index) {
-            this.passengers.splice(index, 1, passenger);
-            this.checkPassengersComplete();
+            this.passengers[index] = passenger
         },
-
-        useExistingPassenger(/* index */) {
-            // 从本地存储获取已保存的乘客信息
-            const savedPassengers = JSON.parse(localStorage.getItem('savedPassengers') || '[]');
-
-            if (savedPassengers.length === 0) {
-                this.$message.warning('没有已保存的乘客信息');
-                return;
+        useExistingPassenger(index) {
+            this.chosenIndex = index
+            this.choosing = true
+            this.loadSaved(1)
+        },
+        async loadSaved(page) {
+            this.loadingSaved = true
+            this.saved = []
+            try {
+                const response = await api.passengers.getAll({ page, page_size: 10 })
+                this.saved = response.results || response
+                this.savedTotal = response.count ?? this.saved.length
+                this.savedPage = page
+            } catch { this.choosing = false }
+            finally { this.loadingSaved = false }
+        },
+        pick(row, type) {
+            this.passengers[this.chosenIndex] = {
+                ...blankPassenger(), name: row.name, gender: row.gender, birthDate: row.birth_date,
+                idType: type, idNumber: type === 'idcard' ? row.id_card : row.passport_number
             }
-
-            this.openPassengerSelectionDialog(savedPassengers);
+            this.choosing = false
         },
-
-        // 打开乘客选择对话框
-        openPassengerSelectionDialog(savedPassengers) {
-            this.selectedPassengerIds = []; // 初始化选中的乘客ID列表
-
-            // 使用HTML字符串创建对话框
-            this.$msgbox({
-                title: '选择乘客',
-                message: this.generatePassengerSelectionHTML(savedPassengers),
-                dangerouslyUseHTMLString: true,
-                customClass: 'passenger-selector-dialog',
-                showCancelButton: true,
-                confirmButtonText: '确定',
-                cancelButtonText: '取消',
-                beforeClose: (action, instance, done) => {
-                    if (action === 'confirm') {
-                        // 获取选中的乘客ID
-                        const selectedIds = this.selectedPassengerIds;
-                        if (selectedIds.length === 0) {
-                            this.$message.warning('请至少选择一位乘客');
-                            return;
-                        }
-
-                        // 应用选择的乘客信息
-                        this.applySelectedPassengers(savedPassengers, selectedIds);
-                        done();
-                    } else {
-                        // 取消选择，移除事件监听器
-                        document.removeEventListener('passenger-checkbox-change', this.handlePassengerCheckboxChange);
-                        done();
-                    }
-                }
-            }).then(() => {
-                // 成功选择，已在beforeClose中处理
-                document.removeEventListener('passenger-checkbox-change', this.handlePassengerCheckboxChange);
-            }).catch(() => {
-                // 取消选择，移除事件监听器
-                document.removeEventListener('passenger-checkbox-change', this.handlePassengerCheckboxChange);
-            });
+        async validateAndNextStep() {
+            try {
+                const [complete, contact] = await Promise.all([
+                    this.$refs.passengerList.validateAllPassengers(), this.$refs.contactForm.validate()
+                ])
+                if (!complete) return this.$message.warning('请补全乘客信息')
+                const ids = this.passengers.map(p => p.idType + '-' + p.idNumber.toUpperCase())
+                if (new Set(ids).size !== ids.length) return this.$message.warning('同一乘客不能重复购票')
+                this.contactInfo = { ...contact }
+                this.agreementChecked = false
+                this.currentStep = 2
+            } catch { this.$message.warning('请检查乘客和联系人信息') }
         },
-
-        // 生成乘客选择HTML
-        generatePassengerSelectionHTML(savedPassengers) {
-            let html = '<div class="saved-passengers-selection">';
-
-            // 添加提示信息
-            html += '<div class="selection-help-text">可以选择多位乘客，一次性添加</div>';
-
-            // 生成每个乘客的选择项
-            savedPassengers.forEach((passenger, idx) => {
-                html += `
-                <div class="saved-passenger-item">
-                    <input type="checkbox" id="passenger-${idx}" class="passenger-checkbox" 
-                           data-idx="${idx}" onclick="document.dispatchEvent(new CustomEvent('passenger-checkbox-change', {detail: {idx: ${idx}, checked: this.checked}}))">
-                    <div class="saved-passenger-info">
-                        <div class="saved-passenger-name">${passenger.name}</div>
-                        <div>
-                            <span>${this.getIdTypeLabel(passenger.idType)}: ${passenger.idNumber}</span>
-                            <span class="passenger-gender">${passenger.gender === 'male' ? '男' : '女'}</span>
-                        </div>
-                    </div>
-                </div>`;
-            });
-
-            html += '</div>';
-
-            // 添加事件监听器
-            setTimeout(() => {
-                document.addEventListener('passenger-checkbox-change', this.handlePassengerCheckboxChange);
-            }, 100);
-
-            return html;
-        },
-
-        // 处理乘客复选框变化事件
-        handlePassengerCheckboxChange(event) {
-            const { idx, checked } = event.detail;
-
-            if (checked) {
-                // 添加选中的乘客ID
-                if (!this.selectedPassengerIds.includes(idx)) {
-                    this.selectedPassengerIds.push(idx);
-                }
-            } else {
-                // 移除取消选中的乘客ID
-                const index = this.selectedPassengerIds.indexOf(idx);
-                if (index > -1) {
-                    this.selectedPassengerIds.splice(index, 1);
-                }
-            }
-        },
-
-        // 应用已选择的乘客
-        applySelectedPassengers(savedPassengers, selectedIds) {
-            if (selectedIds.length === 0) return;
-
-            // 获取选中的乘客信息
-            const selectedPassengers = selectedIds.map(idx => savedPassengers[idx]);
-
-            // 更新当前乘客列表
-            for (let i = 0; i < selectedPassengers.length; i++) {
-                if (i < this.passengers.length) {
-                    // 更新已存在的乘客位置
-                    const updatedPassenger = {
-                        ...selectedPassengers[i],
-                        isComplete: true
-                    };
-                    this.updatePassenger(updatedPassenger, i);
-                }
-            }
-
-            this.$message.success(`已应用${selectedPassengers.length}位乘客信息`);
-        },
-
-        checkPassengersComplete() {
-            // 检查所有乘客信息是否已完成
-            const allComplete = this.passengers.every(p => p.isComplete);
-            if (allComplete) {
-                // 可以做一些UI提示或者其他操作
-            }
-        },
-
-        submitOrder() {
-            if (this.isSubmitting) {
-                return;
-            }
-            this.isSubmitting = true;
-
-            // 检查用户是否已登录
+        async submitOrder() {
+            if (this.isSubmitting || !this.agreementChecked || this.isNextDisabled || this.orderNumber) return
             if (!tokenManager.isAuthenticated()) {
-                this.isSubmitting = false;
-                this.$message.error('请先登录后再提交订单');
-
-                // 提示用户登录并保存当前页面状态
-                this.$confirm('您需要登录才能提交订单，是否立即登录?', '未登录', {
-                    confirmButtonText: '去登录',
-                    cancelButtonText: '取消',
-                    type: 'warning'
-                }).then(() => {
-                    // 保存当前页面状态
-                    sessionStorage.setItem('bookingState', JSON.stringify({
-                        flightId: this.flight.id,
-                        cabinClass: this.cabinClass,
-                        passengerCount: this.passengerCount,
-                        passengers: this.passengers,
-                        contactInfo: this.contactInfo,
-                        paymentMethod: this.paymentMethod
-                    }));
-
-                    // 跳转到登录页面，并设置登录后返回当前页面
-                    this.$router.push({
-                        path: '/login',
-                        query: { redirect: this.$route.fullPath }
-                    });
-                }).catch(() => {
-                    this.$message.info('已取消提交订单');
-                });
-                return;
+                this.saveDraft()
+                this.$message.info('登录后可继续确认订单')
+                this.$router.push({ name: 'login', query: { redirect: this.$route.fullPath } })
+                return
             }
-
-            // 构建订单数据（座位将在值机时分配）
-            const orderData = {
-                flight_id: this.flight.id,
-                cabin_class: this.cabinClass,
-                passengers: this.passengers.map((p) => ({
-                    name: p.name,
-                    gender: p.gender,
-                    id_type: p.idType,
-                    id_number: p.idNumber,
-                    birth_date: this.formatStandardDate(p.birthDate),
-                    phone: p.phone
-                })),
-                contact_info: {
-                    name: this.contactInfo.name,
-                    phone: this.contactInfo.phone,
-                    email: this.contactInfo.email
-                },
-                payment_method: this.paymentMethod
-            };
-
-            // 数据有效性验证
-            let isValid = true;
-            const errors = [];
-
-            if (!orderData.flight_id) {
-                isValid = false;
-                errors.push("航班ID缺失");
-            }
-
-            if (!orderData.passengers || orderData.passengers.length === 0) {
-                isValid = false;
-                errors.push("乘客信息缺失");
-            } else {
-                // 检查乘客数据
-                orderData.passengers.forEach((passenger, index) => {
-                    if (!passenger.name || !passenger.id_number) {
-                        isValid = false;
-                        errors.push(`乘客 ${index + 1} 信息不完整`);
-                    }
-                });
-            }
-
-            if (!isValid) {
-                this.isSubmitting = false;
-                const errorMsg = `提交数据验证失败: ${errors.join(', ')}`;
-                console.error(errorMsg);
-                this.$message.error(errorMsg);
-                return;
-            }
-
-            // 提交订单
-            api.orders.create(orderData)
-                .then(response => {
-                    this.isSubmitting = false;
-                    console.log('订单提交成功:', response);
-                    this.orderNumber = response.order_number || response.data?.order_number;
-                    this.orderSuccessVisible = true;
-
-                    // 保存乘客信息到本地存储
-                    this.savePassengersToLocalStorage();
+            this.isSubmitting = true
+            const userId = tokenManager.getUser()?.id
+            try {
+                const data = await api.orders.create({
+                    flight_id: this.flight.id, cabin_class: this.cabinClass,
+                    passengers: this.passengers.map(p => ({
+                        name: p.name, gender: p.gender, id_type: p.idType, id_number: p.idNumber,
+                        birth_date: p.birthDate, phone: p.phone
+                    })),
+                    contact_info: this.contactInfo
                 })
-                .catch(error => {
-                    this.isSubmitting = false;
-                    console.error('订单提交失败', error);
-
-                    // 获取错误信息
-                    const errorData = error.data || error.response?.data;
-                    const errorMessage = errorData?.detail || errorData?.message || error.message;
-                    
-                    // 检查是否是航班已过期或已取消的错误
-                    const flightExpiredKeywords = ['已过起飞时间', '已起飞', '已取消', '无法预订'];
-                    const isFlightExpired = flightExpiredKeywords.some(keyword => 
-                        errorMessage && errorMessage.includes(keyword)
-                    );
-                    
-                    if (isFlightExpired) {
-                        // 航班已过期，显示友好提示并引导返回搜索
-                        this.$confirm(
-                            '该航班已过起飞时间或已取消，无法继续预订。请重新搜索其他航班。',
-                            '航班不可预订',
-                            {
-                                confirmButtonText: '重新搜索',
-                                cancelButtonText: '返回首页',
-                                type: 'warning'
-                            }
-                        ).then(() => {
-                            // 返回航班搜索页面
-                            this.$router.push({
-                                path: '/flights',
-                                query: {
-                                    departure_city: this.flight?.departure_city || this.flight?.departureCity,
-                                    arrival_city: this.flight?.arrival_city || this.flight?.arrivalCity
-                                }
-                            });
-                        }).catch(() => {
-                            // 返回首页
-                            this.$router.push('/');
-                        });
-                        return;
-                    }
-
-                    // 检查是否是座位已被占用的错误
-                    if (errorMessage && errorMessage.includes('座位') && errorMessage.includes('已被占用')) {
-                        this.$confirm(
-                            '您选择的座位已被其他乘客预订，请重新选择座位。',
-                            '座位已被占用',
-                            {
-                                confirmButtonText: '重新选座',
-                                cancelButtonText: '取消',
-                                type: 'warning'
-                            }
-                        ).then(() => {
-                            // 返回选座步骤并刷新座位图
-                            this.currentStep = 1;
-                            this.selectedSeats = [];
-                            this.fetchSeatMap();
-                        }).catch(() => {});
-                        return;
-                    }
-
-                    // 其他错误的处理
-                    let displayMessage = '订单提交失败，请稍后重试';
-                    if (error.response) {
-                        // 服务器返回了错误响应
-                        const status = error.response.status;
-                        const data = error.response.data;
-
-                        // 记录完整的错误响应以便调试
-                        console.log('错误响应状态:', status);
-                        console.log('错误响应数据:', data);
-
-                        if (status === 401) {
-                            displayMessage = '您的登录已过期，请重新登录';
-                            // 清除无效的token
-                            tokenManager.clearToken();
-
-                            // 提示用户重新登录
-                            this.$confirm('您的登录已过期，需要重新登录才能提交订单，是否立即登录?', '登录已过期', {
-                                confirmButtonText: '去登录',
-                                cancelButtonText: '取消',
-                                type: 'warning'
-                            }).then(() => {
-                                // 保存当前页面状态
-                                sessionStorage.setItem('bookingState', JSON.stringify({
-                                    flightId: this.flight.id,
-                                    cabinClass: this.cabinClass,
-                                    passengerCount: this.passengerCount,
-                                    selectedSeats: this.selectedSeats,
-                                    passengers: this.passengers,
-                                    contactInfo: this.contactInfo,
-                                    paymentMethod: this.paymentMethod
-                                }));
-
-                                // 跳转到登录页面
-                                this.$router.push({
-                                    path: '/login',
-                                    query: { redirect: this.$route.fullPath }
-                                });
-                            }).catch(() => {
-                                this.$message.info('已取消提交订单');
-                            });
-                            return;
-                        } else if (status === 500) {
-                            displayMessage = '服务器内部错误，请联系客服或稍后再试';
-                        } else if (data && data.detail) {
-                            displayMessage = `订单提交失败: ${data.detail}`;
-                        } else if (data && data.message) {
-                            displayMessage = `订单提交失败: ${data.message}`;
-                        } else if (data && typeof data === 'string') {
-                            displayMessage = `订单提交失败: ${data}`;
-                        }
-
-                        // 针对常见错误给出更具体的提示
-                        if (error.response.status === 400) {
-                            // 尝试解析所有错误字段
-                            if (typeof data === 'object') {
-                                const errorDetails = [];
-                                for (const key in data) {
-                                    if (Array.isArray(data[key])) {
-                                        errorDetails.push(`${key}: ${data[key].join(', ')}`);
-                                    } else if (typeof data[key] === 'string') {
-                                        errorDetails.push(`${key}: ${data[key]}`);
-                                    } else if (data[key] !== null && typeof data[key] === 'object') {
-                                        // 处理嵌套对象
-                                        for (const nestedKey in data[key]) {
-                                            errorDetails.push(`${key}.${nestedKey}: ${data[key][nestedKey]}`);
-                                        }
-                                    }
-                                }
-
-                                if (errorDetails.length > 0) {
-                                    displayMessage = `请求数据错误: ${errorDetails.join('; ')}`;
-                                }
-                            }
-                        }
-                    }
-
-                    this.$message.error(displayMessage);
-
-                    // 如果是API连接问题，提供重试选项
-                    if (error.message === 'Network Error' || error.code === 'ECONNABORTED') {
-                        this.$confirm('网络连接错误，是否重试?', '提交失败', {
-                            confirmButtonText: '重试',
-                            cancelButtonText: '取消',
-                            type: 'warning'
-                        }).then(() => {
-                            this.submitOrder(); // 重试提交
-                        }).catch(() => {
-                            this.$message.info('已取消重试');
-                        });
-                    }
-                });
+                this.orderNumber = data.order_number
+                this.orderSuccessVisible = true
+            } catch (error) {
+                if (error.status === 401) this.saveDraft(userId)
+                if (error.status === 0) this.$message.warning('提交结果未确认，请先在我的订单中核对，避免重复下单')
+                if (error.status === 400 && /余票|座位不足|无法预订|不可预订|起飞时间/.test(error.message)) {
+                    this.flight = null
+                    this.currentStep = 0
+                }
+            } finally { this.isSubmitting = false }
         },
-
-        // 保存乘客信息到本地存储
-        savePassengersToLocalStorage() {
-            try {
-                // 获取已保存的乘客
-                const existingPassengers = JSON.parse(localStorage.getItem('savedPassengers') || '[]');
-
-                // 合并并去重
-                const allPassengers = [...existingPassengers];
-                this.passengers.forEach(newP => {
-                    if (!allPassengers.some(p => p.idNumber === newP.idNumber)) {
-                        allPassengers.push({
-                            name: newP.name,
-                            gender: newP.gender,
-                            idType: newP.idType,
-                            idNumber: newP.idNumber,
-                            birthDate: newP.birthDate,
-                            phone: newP.phone
-                        });
-                    }
-                });
-
-                // 保存到本地存储
-                localStorage.setItem('savedPassengers', JSON.stringify(allPassengers));
-            } catch (e) {
-                console.error('保存乘客信息失败', e);
-            }
-        },
-
         goToOrderDetail() {
-            this.$router.push({
-                name: 'orderDetail',
-                params: { orderId: this.orderNumber }
-            });
+            this.$router.push({ name: 'orderDetail', params: { orderId: this.orderNumber },
+                query: { returnDate: this.$route.query.returnDate } })
         },
-
         goToPayment() {
-            this.$router.push({
-                name: 'payment',
-                params: { orderId: this.orderNumber }
-            });
+            this.$router.push({ name: 'payment', params: { orderId: this.orderNumber },
+                query: { returnDate: this.$route.query.returnDate } })
         },
-
-        goToHome() {
-            this.$router.push('/');
-        },
-
         goBack() {
-            this.$router.go(-1);
+            if (window.history.state?.back?.startsWith('/flights')) this.$router.back()
+            else this.$router.push({ name: 'home' })
         },
-
-        prevStep() {
-            if (this.currentStep > 0) {
-                this.currentStep--;
-            }
-        },
-
-        nextStep() {
-            if (this.currentStep < 3) {
-                this.currentStep++;
-            }
-        },
-
-        formatStandardDate(date) {
-            if (!date) return '';
-            try {
-                // 处理字符串格式的日期
-                if (typeof date === 'string') {
-                    // 如果已经是YYYY-MM-DD格式，直接返回
-                    if (/^\d{4}-\d{2}-\d{2}$/.test(date)) {
-                        return date;
-                    }
-
-                    // 尝试解析其他格式的日期字符串
-                    const d = new Date(date);
-                    if (!isNaN(d.getTime())) {
-                        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-                    }
-                }
-
-                // 处理Date对象
-                if (date instanceof Date) {
-                    return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
-                }
-
-                console.warn('无法格式化日期:', date);
-                return '';
-            } catch (e) {
-                console.error('日期格式化错误:', e);
-                return '';
-            }
-        }
+        prevStep() { this.currentStep = Math.max(0, this.currentStep - 1) },
+        nextStep() { if (!this.isNextDisabled) this.currentStep = 1 }
     }
 }
 </script>
@@ -1768,111 +1133,9 @@ export default {
     }
 }
 
-/* 乘客选择样式 */
-.saved-passengers-selection {
-    max-height: 400px;
-    overflow-y: auto;
-    padding: 10px 0;
-}
-
-.selection-help-text {
-    color: #606266;
-    font-size: 14px;
-    margin-bottom: 15px;
-    padding: 8px 12px;
-    background-color: #f0f9eb;
-    border-radius: 4px;
-}
-
-.saved-passenger-item {
-    display: flex;
-    align-items: center;
-    margin-bottom: 10px;
-    padding: 12px 15px;
-    border-radius: 4px;
-    border-bottom: 1px solid #eee;
-}
-
-.saved-passenger-item:hover {
-    background-color: #f5f9ff;
-}
-
-.passenger-checkbox {
-    margin-right: 15px;
-    width: 18px;
-    height: 18px;
-    cursor: pointer;
-}
-
-.saved-passenger-info {
-    margin-left: 10px;
-    flex-grow: 1;
-}
-
-.passenger-gender {
-    margin-left: 15px;
-}
-
-/* 已保存乘客选择对话框 */
-.passenger-selector-dialog .el-message-box__message {
-    padding: 0;
-    margin: 0;
-}
-
-.saved-passengers-list {
-    max-height: 300px;
-    overflow-y: auto;
-}
-
-/* 多选乘客样式 */
-.saved-passengers-selection {
-    max-height: 400px;
-    overflow-y: auto;
-    padding: 10px 0;
-}
-
-.selection-help-text {
-    color: #606266;
-    font-size: 14px;
-    margin-bottom: 15px;
-    padding: 8px 12px;
-    background-color: #f0f9eb;
-    border-radius: 4px;
-}
-
-.saved-passenger-item {
-    display: flex;
-    align-items: center;
-    padding: 12px 15px;
-    border-bottom: 1px solid #eee;
-    cursor: pointer;
-    transition: background-color 0.2s ease;
-}
-
-.saved-passenger-item:hover {
-    background-color: #f5f9ff;
-}
-
-.saved-passenger-item:last-child {
-    border-bottom: none;
-}
-
-.saved-passenger-name {
-    font-size: 16px;
-    font-weight: 500;
-    margin-bottom: 5px;
-}
-
-.saved-passenger-info {
-    display: flex;
-    flex: 1;
-    margin-left: 15px;
-    justify-content: space-between;
-    font-size: 14px;
-    color: #666;
-}
-
-.passenger-gender {
-    margin-left: 15px;
-}
+.saved-list { min-height: 70px; }
+.saved-row, .dialog-footer { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.saved-row { border-bottom: 1px solid #e0e9f0; padding: 14px 0; }
+.dialog-footer { justify-content: center; }
+.dialog-footer .el-button { margin-left: 0; }
 </style>

@@ -20,7 +20,7 @@ from rest_framework import (
 )
 from rest_framework.authtoken.models import Token
 from rest_framework.decorators import action
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -28,8 +28,9 @@ from rest_framework.views import APIView
 
 from .filters import PassengerFilter
 from .models import Passenger, User
-from .permissions import IsAdminUser, IsOwnerOrAdmin, IsPassengerOwnerOrAdmin
+from .permissions import IsAdminUser, IsOwnerOrAdmin, IsPassengerOwnerOrAdmin, is_app_admin
 from .serializers import (
+    AdminUserSerializer,
     PassengerSerializer,
     ProfileSerializer,
     PasswordChangeSerializer,
@@ -73,6 +74,9 @@ class UserLoginView(APIView):
             try:
                 user_by_email = User.objects.get(email__iexact=username_or_email)
                 user = authenticate(username=user_by_email.username, password=password)
+            except User.MultipleObjectsReturned:
+                return Response({'error': '此邮箱关联多个账号，请使用用户名登录'},
+                                status=status.HTTP_400_BAD_REQUEST)
             except User.DoesNotExist:
                 user = None
 
@@ -231,7 +235,7 @@ class PassengerViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         """获取乘客查询集，管理员可查看所有，普通用户只能查看自己的。"""
         user = self.request.user
-        if user.role == 'admin':
+        if is_app_admin(user) and self.request.query_params.get('mine') != '1':
             return Passenger.objects.order_by('pk')
         return Passenger.objects.filter(user=user).order_by('pk')
 
@@ -303,8 +307,15 @@ class UserManagementViewSet(viewsets.ModelViewSet):
     """用户管理视图集（仅限管理员）。"""
 
     queryset = User.objects.all()
-    serializer_class = UserSerializer
+    serializer_class = AdminUserSerializer
     permission_classes = [IsAuthenticated, IsAdminUser]
+
+    def perform_destroy(self, instance):
+        if not self.get_serializer(instance).get_can_edit(instance):
+            raise PermissionDenied('不能删除本人或受保护的管理账号')
+        if instance.orders.exists():
+            raise ValidationError('该用户有历史订单，请改为停用账号')
+        instance.delete()
 
     def get_serializer_context(self):
         """获取序列化器上下文。"""

@@ -1,6 +1,6 @@
  <template>
     <div class="flight-card"
-        :class="{ 'low-seats': flight.availableSeats < 10, 'special-discount': flight.discount < 0.8 }">
+        :class="{ 'low-seats': remaining < 10, 'special-discount': flight.discount < 0.8 }">
         <div class="flight-header">
             <div class="airline-info">
                 <div class="airline-icon">
@@ -14,8 +14,8 @@
                 </div>
             </div>
             <div class="tags">
-                <div class="seat-info tag-warning" v-if="flight.availableSeats < 10">
-                    仅剩 {{ flight.availableSeats }} 座
+                <div class="seat-info tag-warning" v-if="remaining < 10">
+                    仅剩 {{ remaining }} 座
                 </div>
                 <div class="discount-tag tag-success" v-if="flight.discount < 0.8">
                     超值特惠
@@ -51,8 +51,8 @@
                     <div class="discount" v-if="flight.discount < 1">{{ Math.round((1 - flight.discount) * 100) }}% 折扣
                     </div>
                 </div>
-                <el-button type="primary" @click="selectFlight" :disabled="flight.availableSeats === 0">
-                    {{ flight.availableSeats > 0 ? '选择' : '已售罄' }}
+                <el-button type="primary" @click="selectFlight" :disabled="remaining < requiredSeats">
+                    {{ remaining >= requiredSeats ? '选择' : (remaining ? '余票不足' : '已售罄') }}
                 </el-button>
             </div>
         </div>
@@ -77,17 +77,20 @@
             <div class="details-section">
                 <h4>舱位选择</h4>
                 <el-radio-group v-model="selectedClass" class="cabin-options" @change="handleClassChange">
-                    <el-radio value="economy" border>
+                    <el-radio value="economy" :disabled="seats('economy') < requiredSeats" border>
                         经济舱
                         <span class="cabin-price">¥{{ cabinPrice('economy') }}</span>
+                        <span> · 余 {{ seats('economy') }} 座</span>
                     </el-radio>
-                    <el-radio value="business" border v-if="flight.businessAvailable">
+                    <el-radio value="business" :disabled="seats('business') < requiredSeats" border v-if="flight.businessAvailable">
                         商务舱
                         <span class="cabin-price">¥{{ cabinPrice('business') }}</span>
+                        <span> · 余 {{ seats('business') }} 座</span>
                     </el-radio>
-                    <el-radio value="first" border v-if="flight.firstAvailable">
+                    <el-radio value="first" :disabled="seats('first') < requiredSeats" border v-if="flight.firstAvailable">
                         头等舱
                         <span class="cabin-price">¥{{ cabinPrice('first') }}</span>
+                        <span> · 余 {{ seats('first') }} 座</span>
                     </el-radio>
                 </el-radio-group>
             </div>
@@ -135,7 +138,14 @@ export default {
             selectedClass: this.flight.selectedClass || 'economy'
         };
     },
+    computed: {
+        requiredSeats() { return this.flight.passengerCount || 1; },
+        remaining() { return this.seats(this.selectedClass); }
+    },
     methods: {
+        seats(cabin) {
+            return this.flight.cabinSeats?.[cabin] ?? this.flight.availableSeats;
+        },
         cabinPrice(cabin) {
             const multiplier = { economy: 1, business: 2.5, first: 4 }[cabin] || 1;
             const amount = this.flight.cabinFares?.[cabin] ??

@@ -4,17 +4,39 @@
 提供航班状态自动更新、通知发送等业务逻辑。
 """
 import logging
+from django.db import transaction
 from django.utils import timezone
 
-from .models import Flight
+from notifications.models import Notification
+
+from .models import Flight, FlightSubscription
 
 logger = logging.getLogger(__name__)
+
+
+def notify_subscribers(flight_ids):
+    """只向订阅人发站内通知，与航班更新在同一事务内完成。"""
+    subscriptions = FlightSubscription.objects.filter(flight_id__in=flight_ids).select_related('flight')
+    notices = []
+    for subscription in subscriptions.iterator():
+        flight = subscription.flight
+        departure = timezone.localtime(flight.departure_time).strftime('%Y-%m-%d %H:%M')
+        arrival = timezone.localtime(flight.arrival_time).strftime('%Y-%m-%d %H:%M')
+        notices.append(Notification(
+            user_id=subscription.user_id, notif_type='flight',
+            title=f'{flight.flight_number} 航班动态更新',
+            message=(f'{flight.departure_city}至{flight.arrival_city}的航班 {flight.flight_number} '
+                     f'当前状态为{flight.get_status_display()}。计划起飞 {departure}，计划到达 {arrival}（北京时间）。'),
+        ))
+    if notices:
+        Notification.objects.bulk_create(notices, batch_size=500)
 
 
 class FlightStatusService:
     """航班状态管理服务"""
     
     @classmethod
+    @transaction.atomic
     def update_departed_flights(cls) -> int:
         """
         将已过起飞时间的航班标记为已起飞。
@@ -25,9 +47,14 @@ class FlightStatusService:
         now = timezone.now()
         flights = Flight.objects.filter(
             departure_time__lte=now,
-            status='scheduled'
+            status__in=['scheduled', 'full']
         )
-        count = flights.update(status='departed')
+        # 只通知这次真正由待起飞状态转为已起飞的航班。
+        ids = list(flights.select_for_update().values_list('pk', flat=True))
+        if not ids:
+            return 0
+        count = flights.filter(pk__in=ids).update(status='departed', updated_at=now)
+        notify_subscribers(ids)
         
         if count > 0:
             logger.info(f"已将 {count} 个航班状态更新为已起飞")

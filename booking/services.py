@@ -3,20 +3,21 @@
 
 本模块包含订单增强功能的核心业务逻辑服务，包括座位库存管理、订单超时处理和改签服务。
 """
-import re
+from collections import Counter
 from math import ceil
 from datetime import timedelta
 from decimal import Decimal
 from typing import Dict, Any
 
 from django.db import transaction
-from django.db.models import F, QuerySet
+from django.db.models import F, Prefetch, QuerySet
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
 from core.services import SettingsService
 from flight.models import Flight
 from flight.pricing import cabin_fare
+from flight.seating import SeatLayout
 from booking.models import Order, Ticket, RescheduleLog
 
 
@@ -102,13 +103,32 @@ class InventoryService:
         return True
     
     @staticmethod
-    def normalize_seat(flight, seat):
+    def normalize_seat(flight, seat, cabin=None):
         value = seat.strip().upper() if isinstance(seat, str) else ''
-        match = re.fullmatch(r'([1-9][0-9]{0,8})([A-Z])', value)
-        if (not match or int(match[1]) > (flight.seat_rows or 30)
-                or ord(match[2]) - ord('A') >= (flight.seats_per_row or 6)):
-            raise ValidationError({'detail': '请选择航班座位图中的有效座位', 'code': 'INVALID_SEAT'})
+        layout = SeatLayout.for_flight(flight)
+        if not layout.contains(value, cabin if flight.seat_rows else None):
+            raise ValidationError({'detail': '请选择所购舱位座位图中的有效座位', 'code': 'INVALID_SEAT'})
         return value
+
+    @staticmethod
+    def with_cabin_sales(queryset):
+        return queryset.prefetch_related(Prefetch(
+            'ticket_set', to_attr='cabin_sales',
+            queryset=Ticket.objects.filter(status__in=['valid', 'used']).only('flight_id', 'cabin_class'),
+        ))
+
+    @staticmethod
+    def cabin_availability(flight):
+        layout = SeatLayout.for_flight(flight)
+        if hasattr(flight, 'cabin_sales'):
+            sold = Counter(t.cabin_class for t in flight.cabin_sales)
+        else:
+            sold = Counter(flight.ticket_set.filter(status__in=['valid', 'used'])
+                           .values_list('cabin_class', flat=True))
+        return {
+            cabin: max(0, min(flight.available_seats, layout.capacity(cabin) - sold[cabin]))
+            for cabin in layout.zones
+        }
 
     @staticmethod
     def check_seat_availability(flight: Flight, seat_number: str) -> bool:
@@ -461,14 +481,16 @@ class ReschedulingService:
             raise ValidationError({'code': 'TARGET_FLIGHT_NOT_FOUND', 'message': '目标航班不存在'})
         target_flight = flights[target_flight.pk]
         ReschedulingService.validate_target(locked_ticket, target_flight)
+        target_cabin_class = target_cabin_class or locked_ticket.cabin_class
+        if not InventoryService.cabin_availability(target_flight)[target_cabin_class]:
+            raise ValidationError({'code': 'RESCHEDULE_NO_SEATS', 'message': '目标舱位已售罄'})
         if target_seat is not None:
-            target_seat = InventoryService.normalize_seat(target_flight, target_seat)
+            target_seat = InventoryService.normalize_seat(target_flight, target_seat, target_cabin_class)
         if target_seat and not InventoryService.check_seat_availability(target_flight, target_seat):
             raise ValidationError({
                 'code': 'RESCHEDULE_SEAT_TAKEN',
                 'message': '目标座位已被占用'
             })
-        target_cabin_class = target_cabin_class or locked_ticket.cabin_class
         fee_info = ReschedulingService.calculate_reschedule_fee(
             locked_ticket, target_flight, target_cabin_class
         )

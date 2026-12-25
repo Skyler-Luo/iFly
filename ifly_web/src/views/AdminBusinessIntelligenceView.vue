@@ -3,32 +3,40 @@
     <div class="page-header">
       <h1>商务智能中心</h1>
       <div class="header-actions">
-        <el-button type="primary" @click="exportReport">
-          <i class="fas fa-file-export"></i> 导出报表
+        <el-date-picker v-model="dateRange" type="daterange" range-separator="至"
+          start-placeholder="下单开始日期" end-placeholder="下单结束日期"
+          value-format="YYYY-MM-DD" @change="refreshRange" />
+        <el-button type="primary" :disabled="routeLoading || analysisLoading || trendsLoading" @click="exportReport">
+          导出报表
         </el-button>
       </div>
     </div>
+    <p class="report-note">按下单日期统计已支付、已完成订单的有效和已使用机票。票面收入不含机建费和燃油费，已退票和改签旧票不计入。</p>
 
     <!-- 航线收益分析 -->
     <el-row :gutter="20">
       <el-col :span="24">
         <el-card class="bi-card">
           <div class="card-header">
-            <h2>航线收益分析</h2>
+            <h2>票面收入前十航线</h2>
             <div class="card-actions">
-              <el-radio-group
-                v-model="routeMetric"
-                size="small"
-                @change="fetchRouteAnalysis"
-              >
-                <el-radio-button value="revenue">收入</el-radio-button>
-                <el-radio-button value="profit">利润</el-radio-button>
-                <el-radio-button value="roi">ROI</el-radio-button>
+              <span>假设成本率 (%)</span>
+              <el-input-number v-model="costPercent" placeholder="选填" :controls="false" :precision="2"
+                :min="0.01" :max="99999.99" size="small" aria-label="假设成本率百分比" @change="fetchRouteAnalysis" />
+              <el-radio-group v-model="routeMetric" size="small">
+                <el-radio-button value="revenue">票面收入</el-radio-button>
+                <el-radio-button value="profit" :disabled="!costPercent">估算利润</el-radio-button>
+                <el-radio-button value="roi" :disabled="!costPercent">估算 ROI</el-radio-button>
               </el-radio-group>
             </div>
           </div>
-          <div class="chart-container" style="height: 380px">
-            <v-chart :option="routeProfitOption" autoresize />
+          <p class="report-note">输入成本占票面收入的百分比后可查看测算结果。各航线使用同一成本率。</p>
+          <div v-loading="routeLoading" class="chart-container" style="height: 380px">
+            <el-empty v-if="routeError" :description="routeError">
+              <el-button @click="fetchRouteAnalysis">重新加载</el-button>
+            </el-empty>
+            <el-empty v-else-if="!routeLoading && !routeData.length" description="该时段暂无销售记录" />
+            <v-chart v-else :option="routeProfitOption" autoresize />
           </div>
         </el-card>
       </el-col>
@@ -75,20 +83,6 @@
             </div>
 
             <div class="selector-group">
-              <span class="selector-label">日期范围：</span>
-              <el-date-picker
-                v-model="dateRange"
-                type="daterange"
-                range-separator="至"
-                start-placeholder="开始日期"
-                end-placeholder="结束日期"
-                size="small"
-                value-format="YYYY-MM-DD"
-                style="width: 260px"
-              />
-            </div>
-
-            <div class="selector-group">
               <span class="selector-label">指标：</span>
               <el-checkbox-group v-model="selectedMetrics" size="small">
                 <el-checkbox-button value="revenue">收入</el-checkbox-button>
@@ -114,7 +108,6 @@
             <el-radio-group
               v-model="chartType"
               size="small"
-              @change="updateAnalysisChart"
             >
               <el-radio-button value="bar">柱状图</el-radio-button>
               <el-radio-button value="line">折线图</el-radio-button>
@@ -187,7 +180,7 @@
       <el-col :span="24">
         <el-card class="bi-card">
           <div class="card-header">
-            <h2>趋势分析与预测</h2>
+            <h2>每日票面收入趋势</h2>
             <div class="card-actions">
               <el-button
                 size="small"
@@ -235,6 +228,11 @@
 import VChart from '@/components/charts'
 import api from '../services/api'
 import { ElMessage } from 'element-plus'
+import { exportCsv } from '@/utils/exportCsv'
+import { shanghaiTime } from '@/utils/flightDisplay'
+
+const metricNames = { revenue: '票面收入', order_count: '订单数', avg_price: '平均票价' }
+const today = () => shanghaiTime(new Date()).slice(0, 10)
 
 export default {
   name: 'AdminBusinessIntelligenceView',
@@ -245,12 +243,13 @@ export default {
     return {
       // 航线分析
       routeMetric: 'revenue',
-      routeData: {
-        routes: [],
-        revenue: [],
-        profit: [],
-        roi: []
-      },
+      routeData: [],
+      routeLoading: false,
+      routeError: '',
+      costPercent: undefined,
+      routeRequest: 0,
+      trendsRequest: 0,
+      analysisRequest: 0,
 
       // 多维度分析
       selectedDimensions: ['time'],
@@ -269,15 +268,16 @@ export default {
     }
   },
   computed: {
-    // 航线收益图表配置
+    period() {
+      return this.dateRange?.length === 2
+        ? { start_date: this.dateRange[0], end_date: this.dateRange[1] } : {}
+    },
+    analysisOptions() {
+      return JSON.stringify([this.selectedDimensions, this.selectedMetrics, this.timeGranularity, this.dateRange])
+    },
     routeProfitOption() {
-      const metricData = this.routeData[this.routeMetric] || []
-      const metricName =
-        this.routeMetric === 'revenue'
-          ? '收入'
-          : this.routeMetric === 'profit'
-          ? '利润'
-          : 'ROI'
+      const metricData = this.routeData.map(row => row[this.routeMetric])
+      const metricName = { revenue: '票面收入', profit: '估算利润', roi: '估算 ROI' }[this.routeMetric]
       const formatter = this.routeMetric === 'roi' ? '{c}%' : '¥{c}'
 
       return {
@@ -294,7 +294,7 @@ export default {
         },
         xAxis: {
           type: 'category',
-          data: this.routeData.routes || [],
+          data: this.routeData.map(row => row.route),
           axisLabel: { interval: 0, rotate: 30 }
         },
         yAxis: {
@@ -365,7 +365,7 @@ export default {
 
       // 根据选择的维度添加列
       if (this.selectedDimensions.includes('time')) {
-        columns.push({ prop: 'time_period', label: '时间', width: 120 })
+        columns.push({ prop: 'time_period', label: '周期起始日', width: 125 })
       }
       if (this.selectedDimensions.includes('route')) {
         columns.push({
@@ -437,9 +437,9 @@ export default {
       }
 
       const data = this.trendsData
-      const periods = data.map(d => d.time_period || d.period || '')
+      const periods = data.map(d => (d.time_period || d.period || '').slice(0, 10))
       const revenues = data.map(d => d.revenue || 0)
-      const movingAverages = data.map(d => d.moving_average || null)
+      const movingAverages = data.map(d => d.moving_average ?? null)
 
       return {
         tooltip: {
@@ -505,25 +505,27 @@ export default {
       }
     }
   },
+  watch: {
+    analysisOptions() {
+      this.analysisRequest++
+      this.analysisLoading = false
+      this.analysisData = []
+      this.analysisError = null
+    }
+  },
   methods: {
-    // 构建柱状图/折线图配置
-    buildBarLineChartOption(data) {
-      // 获取 X 轴数据
-      let xAxisData = []
-      if (this.selectedDimensions.includes('time')) {
-        xAxisData = data.map(d => d.time_period || '')
-      } else if (this.selectedDimensions.includes('route')) {
-        xAxisData = data.map(
-          d =>
-            `${d.tickets__flight__departure_city || ''}-${
-              d.tickets__flight__arrival_city || ''
-            }`
-        )
-      } else if (this.selectedDimensions.includes('cabin_class')) {
-        xAxisData = data.map(d => this.formatCabinClass(d.tickets__cabin_class))
-      } else if (this.selectedDimensions.includes('user_segment')) {
-        xAxisData = data.map(d => this.formatUserSegment(d.user_segment))
+    dimensionLabel(row) {
+      const parts = []
+      if (this.selectedDimensions.includes('time')) parts.push(row.time_period?.slice(0, 10))
+      if (this.selectedDimensions.includes('route')) {
+        parts.push([row.tickets__flight__departure_city, row.tickets__flight__arrival_city].join('-'))
       }
+      if (this.selectedDimensions.includes('cabin_class')) parts.push(this.formatCabinClass(row.tickets__cabin_class))
+      if (this.selectedDimensions.includes('user_segment')) parts.push(this.formatUserSegment(row.user_segment))
+      return parts.join(' · ')
+    },
+    buildBarLineChartOption(data) {
+      const xAxisData = data.map(row => this.dimensionLabel(row))
 
       // 构建系列数据
       const series = []
@@ -599,30 +601,7 @@ export default {
           ? '订单数'
           : '均价'
 
-      let pieData = []
-      if (this.selectedDimensions.includes('route')) {
-        pieData = data.map(d => ({
-          name: `${d.tickets__flight__departure_city || ''}-${
-            d.tickets__flight__arrival_city || ''
-          }`,
-          value: d[metric] || 0
-        }))
-      } else if (this.selectedDimensions.includes('cabin_class')) {
-        pieData = data.map(d => ({
-          name: this.formatCabinClass(d.tickets__cabin_class),
-          value: d[metric] || 0
-        }))
-      } else if (this.selectedDimensions.includes('user_segment')) {
-        pieData = data.map(d => ({
-          name: this.formatUserSegment(d.user_segment),
-          value: d[metric] || 0
-        }))
-      } else {
-        pieData = data.map((d, i) => ({
-          name: d.time_period || `项目${i + 1}`,
-          value: d[metric] || 0
-        }))
-      }
+      const pieData = data.map(row => ({ name: this.dimensionLabel(row), value: row[metric] ?? 0 }))
 
       return {
         tooltip: {
@@ -683,27 +662,21 @@ export default {
       )
     },
 
-    // 获取航线分析数据
     async fetchRouteAnalysis() {
+      const request = ++this.routeRequest
+      if (!this.costPercent) this.routeMetric = 'revenue'
+      this.routeLoading = true
+      this.routeError = ''
+      this.routeData = []
       try {
-        // 获取所有三种指标的数据
-        const [revenueRes, profitRes, roiRes] = await Promise.all([
-          api.admin.analytics.getRouteAnalytics({ metric: 'revenue' }),
-          api.admin.analytics.getRouteAnalytics({ metric: 'profit' }),
-          api.admin.analytics.getRouteAnalytics({ metric: 'roi' })
-        ])
-
-        // 转换数据格式
-        if (revenueRes && revenueRes.route_data) {
-          this.routeData = {
-            routes: revenueRes.route_data.map(item => item.route),
-            revenue: revenueRes.route_data.map(item => item.value),
-            profit: profitRes?.route_data?.map(item => item.value) || [],
-            roi: roiRes?.route_data?.map(item => item.value) || []
-          }
-        }
+        const response = await api.admin.analytics.getRouteAnalytics({
+          ...this.period, cost_percent: this.costPercent || undefined
+        })
+        if (request === this.routeRequest) this.routeData = response.route_data
       } catch (error) {
-        /* error-handling */ console.error('获取航线分析数据失败:', error)
+        if (request === this.routeRequest) this.routeError = '航线收入加载失败'
+      } finally {
+        if (request === this.routeRequest) this.routeLoading = false
       }
     },
 
@@ -718,114 +691,57 @@ export default {
         return
       }
 
+      const request = ++this.analysisRequest
       this.analysisLoading = true
+      this.analysisData = []
       this.analysisError = null
-
       try {
-        const params = {
+        const response = await api.admin.analytics.getMultiDimensionAnalysis({
           dimensions: this.selectedDimensions,
           metrics: this.selectedMetrics,
-          time_granularity: this.timeGranularity
-        }
-
-        if (this.dateRange && this.dateRange.length === 2) {
-          params.start_date = this.dateRange[0]
-          params.end_date = this.dateRange[1]
-        }
-
-        const response = await api.admin.analytics.getMultiDimensionAnalysis(
-          params
-        )
-
-        if (response && response.data) {
-          this.analysisData = response.data
-          if (this.analysisData.length === 0) {
-            this.analysisError = '没有符合条件的数据'
-          }
-        } else {
-          this.analysisData = []
-          this.analysisError = '数据暂无'
-        }
-      } catch (error) {
-        /* error-handling */ console.error('获取多维度分析数据失败:', error)
-        this.analysisError = '获取数据失败，请稍后重试'
-        this.analysisData = []
-      } finally {
-        this.analysisLoading = false
-      }
-    },
-
-    // 更新分析图表
-    updateAnalysisChart() {
-      // 图表会通过 computed 属性自动更新
-    },
-
-    // 获取趋势分析数据
-    async fetchTrends() {
-      this.trendsLoading = true
-
-      try {
-        const params = {}
-        if (this.dateRange && this.dateRange.length === 2) {
-          params.start_date = this.dateRange[0]
-          params.end_date = this.dateRange[1]
-        }
-
-        const response = await api.admin.analytics.getTrends(params)
-
-        if (response) {
-          this.trendsData = response.trend_data || []
-          this.seasonalPatterns = response.seasonal_patterns || null
-        }
-      } catch (error) {
-        /* error-handling */ console.error('获取趋势分析数据失败:', error)
-        this.trendsData = []
-        this.seasonalPatterns = null
-      } finally {
-        this.trendsLoading = false
-      }
-    },
-
-    // 导出 CSV
-    exportCSV() {
-      if (!this.hasAnalysisData) {
-        ElMessage.warning('没有可导出的数据')
-        return
-      }
-
-      // 构建 CSV 内容
-      const headers = this.analysisTableColumns.map(col => col.label)
-      const rows = this.analysisData.map(row => {
-        return this.analysisTableColumns.map(col => {
-          const value = row[col.prop]
-          if (col.prop === 'revenue' || col.prop === 'avg_price') {
-            return value || 0
-          }
-          if (col.prop === 'tickets__cabin_class') {
-            return this.formatCabinClass(value)
-          }
-          if (col.prop === 'user_segment') {
-            return this.formatUserSegment(value)
-          }
-          return value || ''
+          time_granularity: this.timeGranularity,
+          ...this.period
         })
-      })
+        if (request !== this.analysisRequest) return
+        this.analysisData = response.data.map(item => ({
+          ...item, time_period: item.time_period?.slice(0, 10)
+        }))
+        if (!this.analysisData.length) this.analysisError = '没有符合条件的数据'
+      } catch (error) {
+        if (request === this.analysisRequest) this.analysisError = '获取数据失败，请稍后重试'
+      } finally {
+        if (request === this.analysisRequest) this.analysisLoading = false
+      }
+    },
 
-      let csvContent = '\uFEFF' // BOM for UTF-8
-      csvContent += headers.join(',') + '\n'
-      rows.forEach(row => {
-        csvContent += row.map(cell => `"${cell}"`).join(',') + '\n'
-      })
+    async fetchTrends() {
+      const request = ++this.trendsRequest
+      this.trendsLoading = true
+      this.trendsData = []
+      this.seasonalPatterns = null
+      try {
+        const response = await api.admin.analytics.getTrends(this.period)
+        if (request !== this.trendsRequest) return
+        if (response.error) {
+          ElMessage.error(response.error)
+          return
+        }
+        this.trendsData = response.trend_data || []
+        this.seasonalPatterns = response.seasonal_patterns || null
+      } catch (error) {
+        if (request === this.trendsRequest) ElMessage.error('趋势数据加载失败')
+      } finally {
+        if (request === this.trendsRequest) this.trendsLoading = false
+      }
+    },
 
-      // 下载文件
-      const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' })
-      const link = document.createElement('a')
-      link.href = URL.createObjectURL(blob)
-      link.download = `多维度分析_${new Date().toISOString().slice(0, 10)}.csv`
-      link.click()
-      URL.revokeObjectURL(link.href)
-
-      ElMessage.success('CSV 导出成功')
+    exportCSV() {
+      const columns = this.analysisTableColumns
+      const rows = this.analysisData.map(row => columns.map(column => {
+        if (column.prop === 'tickets__cabin_class' || column.prop === 'user_segment') return column.formatter(row)
+        return row[column.prop]
+      }))
+      exportCsv('多维度分析_' + today(), columns.map(col => col.label), rows)
     },
 
     // 导出图表
@@ -837,7 +753,7 @@ export default {
       }
 
       try {
-        const url = chartRef.chart.getDataURL({
+        const url = chartRef.getDataURL({
           type: 'png',
           pixelRatio: 2,
           backgroundColor: '#fff'
@@ -857,25 +773,47 @@ export default {
       }
     },
 
-    // 导出报表
     exportReport() {
-      ElMessage.info('报表导出功能开发中')
+      const rows = []
+      for (const row of this.routeData) {
+        rows.push(['航线前十', row.route, '票面收入', row.revenue, '元'])
+        if (row.profit != null) {
+          rows.push(['航线前十', row.route, '估算利润', row.profit, '元', this.costPercent])
+          rows.push(['航线前十', row.route, '估算 ROI', row.roi, '%', this.costPercent])
+        }
+      }
+      for (const row of this.analysisData) {
+        for (const metric of this.selectedMetrics) {
+          rows.push(['多维度分析', this.dimensionLabel(row), metricNames[metric], row[metric],
+            metric === 'order_count' ? '单' : '元'])
+        }
+      }
+      for (const row of this.trendsData) {
+        const date = (row.time_period || row.period).slice(0, 10)
+        rows.push(['收入趋势', date, '票面收入', row.revenue, '元'])
+        rows.push(['收入趋势', date, '移动平均', row.moving_average, '元'])
+      }
+      if (!rows.length) return ElMessage.warning('暂无可导出的数据')
+      const range = this.dateRange?.length ? this.dateRange.join('至') : '全部日期'
+      exportCsv('经营报表_' + range + '_' + today(),
+        ['报表', '分组', '指标', '数值', '单位', '假设成本率 (%)', '下单日期范围'],
+        rows.map(([section, group, metric, value, unit, cost]) => [section, group, metric, value, unit, cost, range]))
     },
 
-    // 初始化数据
-    async initData() {
-      await Promise.all([this.fetchRouteAnalysis(), this.fetchTrends()])
+    refreshRange() {
+      this.fetchRouteAnalysis()
+      this.fetchTrends()
     }
   },
   mounted() {
-    this.initData()
+    this.refreshRange()
   }
 }
 </script>
 
 <style scoped>
 .business-intelligence {
-  padding: 20px 40px;
+  padding: 20px clamp(14px, 3vw, 40px);
   width: 100%;
   box-sizing: border-box;
 }
@@ -919,8 +857,13 @@ export default {
   color: #333;
 }
 
-.card-actions {
+.page-header, .card-header { flex-wrap: wrap; gap: 12px; }
+.report-note { color: #536a80; font-size: 14px; line-height: 1.6; }
+.header-actions, .card-actions {
   display: flex;
+  flex-wrap: wrap;
+  max-width: 100%;
+  font-size: 14px;
   align-items: center;
   gap: 10px;
 }

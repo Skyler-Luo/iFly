@@ -6,9 +6,14 @@ accounts 序列化器模块。
 import re
 
 from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import transaction
 from rest_framework import serializers
+from rest_framework.authtoken.models import Token
+from rest_framework.exceptions import PermissionDenied
 
 from .models import Passenger, User
+from .permissions import is_app_admin
 
 
 class PassengerSerializer(serializers.ModelSerializer):
@@ -26,11 +31,15 @@ class UserSerializer(serializers.ModelSerializer):
     """用户信息序列化器。"""
 
     avatar_url = serializers.SerializerMethodField()
+    is_admin = serializers.SerializerMethodField()
+
+    def get_is_admin(self, obj):
+        return is_app_admin(obj)
 
     class Meta:
         model = User
         fields = [
-            'id', 'username', 'email', 'phone', 'role', 'is_active',
+            'id', 'username', 'email', 'phone', 'role', 'is_active', 'is_admin',
             'date_joined', 'last_login', 'avatar', 'avatar_url', 
             'real_name', 'id_card', 'gender', 'address'
         ]
@@ -49,6 +58,64 @@ class UserSerializer(serializers.ModelSerializer):
 class ProfileSerializer(UserSerializer):
     class Meta(UserSerializer.Meta):
         read_only_fields = [*UserSerializer.Meta.read_only_fields, 'role', 'is_active']
+
+
+class AdminUserSerializer(UserSerializer):
+    """管理端创建和修改账号，不返回密码或接受 Django 权限字段。"""
+
+    password = serializers.CharField(write_only=True, required=False, trim_whitespace=False)
+    can_edit = serializers.SerializerMethodField()
+    can_assign_role = serializers.SerializerMethodField()
+
+    class Meta(UserSerializer.Meta):
+        fields = [
+            'id', 'username', 'email', 'phone', 'role', 'is_active', 'is_admin', 'date_joined',
+            'avatar_url', 'real_name', 'address', 'password', 'can_edit', 'can_assign_role',
+        ]
+
+    def get_can_edit(self, obj):
+        actor = self.context['request'].user
+        return actor.pk != obj.pk and not obj.is_superuser and (
+            actor.is_superuser or not (obj.is_staff or is_app_admin(obj))
+        )
+
+    def get_can_assign_role(self, obj):
+        return self.context['request'].user.is_superuser
+
+    def validate(self, attrs):
+        if self.instance and not self.get_can_edit(self.instance):
+            raise PermissionDenied('不能在这里修改本人或受保护的管理账号')
+        if attrs.get('role') == 'admin' and not self.get_can_assign_role(self.instance):
+            raise PermissionDenied('只有超级用户可授予管理员角色')
+        if not self.instance and 'password' not in attrs:
+            raise serializers.ValidationError({'password': '请设置初始密码'})
+        if 'password' in attrs:
+            user = User(**{key: attrs.get(key, getattr(self.instance, key, ''))
+                           for key in ('username', 'email')})
+            try:
+                validate_password(attrs['password'], user)
+            except DjangoValidationError as error:
+                raise serializers.ValidationError({'password': error.messages})
+        return attrs
+
+    def create(self, validated_data):
+        return User.objects.create_user(**validated_data)
+
+    @transaction.atomic
+    def update(self, instance, validated_data):
+        password = validated_data.pop('password', None)
+        if password:
+            instance.set_password(password)
+            validated_data['password'] = instance.password
+        if password or validated_data.get('is_active') is False or (
+            'role' in validated_data and validated_data['role'] != instance.role
+        ):
+            Token.objects.filter(user=instance).delete()
+        for field, value in validated_data.items():
+            setattr(instance, field, value)
+        if validated_data:
+            instance.save(update_fields=list(validated_data))
+        return instance
 
 
 class UserRegistrationSerializer(serializers.ModelSerializer):

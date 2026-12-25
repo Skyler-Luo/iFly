@@ -3,6 +3,7 @@
 
 本模块定义了航班相关的数据模型，包括航班信息、座位布局、状态管理等。
 """
+from django.conf import settings
 from django.db import models
 
 
@@ -61,4 +62,17 @@ class Flight(models.Model):
             models.Index(fields=['status', 'departure_time']),
             models.Index(fields=['departure_time']),
             models.Index(fields=['price']),
+        ]
+
+
+class FlightSubscription(models.Model):
+    """用户主动订阅航班的站内变动提醒。"""
+
+    flight = models.ForeignKey(Flight, on_delete=models.CASCADE, related_name='subscriptions')
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE,
+                             related_name='flight_subscriptions')
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['user', 'flight'], name='unique_user_flight_subscription'),
         ]

@@ -78,7 +78,8 @@
                     <h2>支付成功</h2>
                     <p>您的订单已完成支付</p>
                     <div class="success-actions">
-                        <el-button type="primary" @click="goToOrderDetail">查看订单详情</el-button>
+                        <el-button v-if="returnQuery" type="primary" @click="$router.push({ name: 'flights', query: returnQuery })">继续预订返程</el-button>
+                        <el-button :type="returnQuery ? 'default' : 'primary'" @click="goToOrderDetail">查看订单详情</el-button>
                         <el-button @click="goToHome">返回首页</el-button>
                     </div>
                 </div>
@@ -110,7 +111,8 @@ export default {
             isLoading: true,
             order: null,
             paymentMethod: '',
-            paymentSuccess: false
+            paymentSuccess: false,
+            returnQuery: null
         };
     },
     computed: {
@@ -162,7 +164,6 @@ export default {
             // 使用真实API获取订单详情
             api.orders.getDetail(orderId)
                 .then(response => {
-                    console.log('订单详情:', response);
                     const data = response.data || response;
 
                     this.order = {
@@ -172,6 +173,18 @@ export default {
                         expired: Boolean(data.expires_at && Number(data.remaining_time) <= 0),
                         status: data.status || 'pending'
                     };
+                    const ticket = data.tickets?.find(item => item.status === 'valid');
+                    if (this.$route.query.returnDate && ticket) {
+                        this.returnQuery = {
+                            from: ticket.arrival_city,
+                            to: ticket.departure_city,
+                            date: this.$route.query.returnDate,
+                            after: ticket.arrival_time,
+                            passengers: data.tickets.filter(item => item.status === 'valid').length,
+                            cabin: ticket.cabin_class
+                        };
+                        this.paymentSuccess = data.status === 'paid';
+                    }
                     this.isLoading = false;
                 })
                 .catch(error => {
@@ -426,6 +439,7 @@ export default {
 }
 
 .success-actions {
+    flex-wrap: wrap;
     margin-top: 30px;
     display: flex;
     justify-content: center;

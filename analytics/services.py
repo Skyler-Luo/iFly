@@ -7,10 +7,11 @@
 import csv
 import io
 from datetime import datetime, timedelta
+from decimal import Decimal, ROUND_HALF_UP
 from statistics import mean, stdev
 from typing import Dict, List, Literal, Optional
 
-from django.db.models import Avg, Case, Count, F, Sum, Value, When
+from django.db.models import Avg, Case, Count, F, OuterRef, Subquery, Sum, Value, When
 from django.db.models.functions import (
     TruncDay,
     TruncMonth,
@@ -21,6 +22,18 @@ from django.db.models.functions import (
 
 from booking.models import Order, Ticket
 from flight.models import Flight
+
+
+def ticket_sales(start_date=None, end_date=None):
+    """按下单时间筛选销售记录，复用同一机票关联统计票面金额，排除退改旧票。"""
+    orders = Order.objects.filter(
+        status__in=['paid', 'completed'], tickets__status__in=['valid', 'used']
+    )
+    if start_date:
+        orders = orders.filter(created_at__gte=start_date)
+    if end_date:
+        orders = orders.filter(created_at__lte=end_date)
+    return orders
 
 
 class MultiDimensionAnalytics:
@@ -59,12 +72,12 @@ class MultiDimensionAnalytics:
         Returns:
             包含分析结果的字典
         """
-        queryset = Order.objects.filter(status='paid')
-
-        if start_date:
-            queryset = queryset.filter(created_at__gte=start_date)
-        if end_date:
-            queryset = queryset.filter(created_at__lte=end_date)
+        queryset = ticket_sales(start_date, end_date)
+        if 'user_segment' in dimensions:
+            paid_counts = Order.objects.filter(
+                user_id=OuterRef('user_id'), status__in=['paid', 'completed']
+            ).order_by().values('user_id').annotate(n=Count('id')).values('n')
+            queryset = queryset.annotate(paid_count=Subquery(paid_counts[:1]))
 
         # 构建分组字段和注解
         group_fields = []
@@ -92,11 +105,11 @@ class MultiDimensionAnalytics:
 
         metric_annotations = {}
         if 'revenue' in metrics:
-            metric_annotations['revenue'] = Sum('total_price')
+            metric_annotations['revenue'] = Sum('tickets__price')
         if 'order_count' in metrics:
             metric_annotations['order_count'] = Count('id', distinct=True)
         if 'avg_price' in metrics:
-            metric_annotations['avg_price'] = Avg('total_price')
+            metric_annotations['avg_price'] = Avg('tickets__price')
         if 'ticket_count' in metrics:
             metric_annotations['ticket_count'] = Count('tickets__id')
 
@@ -104,7 +117,7 @@ class MultiDimensionAnalytics:
             queryset = queryset.annotate(**annotations)
 
         if group_fields:
-            result = queryset.values(*group_fields).annotate(**metric_annotations)
+            result = queryset.values(*group_fields).annotate(**metric_annotations).order_by(*group_fields)
         else:
             # 无分组时返回总计
             result = [queryset.aggregate(**metric_annotations)]
@@ -129,8 +142,8 @@ class MultiDimensionAnalytics:
         - new: 其他
         """
         return Case(
-            When(user__orders__count__gte=10, then=Value('vip')),
-            When(user__orders__count__gte=2, then=Value('returning')),
+            When(paid_count__gte=10, then=Value('vip')),
+            When(paid_count__gte=2, then=Value('returning')),
             default=Value('new'),
         )
 
@@ -143,6 +156,8 @@ class MultiDimensionAnalytics:
                 if hasattr(value, 'isoformat'):
                     # 日期时间类型转为 ISO 格式字符串
                     formatted_item[key] = value.isoformat()
+                elif isinstance(value, Decimal):
+                    formatted_item[key] = float(value.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP))
                 elif isinstance(value, (int, float, str, type(None))):
                     formatted_item[key] = value
                 else:

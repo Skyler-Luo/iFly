@@ -1,6 +1,8 @@
 """航班视图模块，提供航班查询、预订、管理等 API 接口。"""
 import logging
 from decimal import Decimal
+from django.db import transaction
+from django.db.models import Exists, OuterRef
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import serializers
 
@@ -12,11 +14,42 @@ from booking.models import Ticket
 from booking.services import InventoryService
 from core.config.airport_data import get_airport_info, get_airline_info
 from .filters import FlightFilter
-from .models import Flight
+from .models import Flight, FlightSubscription
+from .seating import SeatLayout
 from .pricing import AIRPORT_FEE, FUEL_FEE, CABIN_MULTIPLIERS, cabin_fare
 from .serializers import FlightSerializer
 
-class FlightViewSet(viewsets.ModelViewSet):
+class FlightWriteMixin:
+    """管理接口和航班接口共用写入锁，避免将读到的旧库存写回数据库。"""
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        if self.request.method in ('PUT', 'PATCH', 'DELETE') or self.action in ('depart', 'cancel_flight', 'subscription'):
+            return queryset.select_for_update()
+        return queryset
+
+    @transaction.atomic
+    def update(self, request, *args, **kwargs):
+        return super().update(request, *args, **kwargs)
+
+    @transaction.atomic
+    def destroy(self, request, *args, **kwargs):
+        flight = self.get_object()
+        if Ticket.objects.filter(flight=flight).exists():
+            raise serializers.ValidationError({'detail': '该航班已有出票记录，请改为取消航班'})
+        self.perform_destroy(flight)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    @transaction.atomic
+    def set_status(self, flight_status):
+        flight = self.get_object()
+        serializer = self.get_serializer(flight, data={'status': flight_status}, partial=True)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return Response(serializer.data)
+
+
+class FlightViewSet(FlightWriteMixin, viewsets.ModelViewSet):
     queryset = Flight.objects.all()
     serializer_class = FlightSerializer
     filter_backends = [DjangoFilterBackend, drf_filters.OrderingFilter, drf_filters.SearchFilter]
@@ -25,6 +58,14 @@ class FlightViewSet(viewsets.ModelViewSet):
     ordering_fields = ['departure_time', 'arrival_time', 'price']
     ordering = ['departure_time']
 
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        if self.action == 'list' and self.request.user.is_authenticated:
+            queryset = queryset.annotate(subscribed=Exists(FlightSubscription.objects.filter(
+                flight_id=OuterRef('pk'), user=self.request.user
+            )))
+        return queryset
+
     def get_permissions(self):
         admin_actions = [
             'create', 'update', 'partial_update', 'destroy',
@@ -32,11 +73,23 @@ class FlightViewSet(viewsets.ModelViewSet):
         ]
         if self.action in admin_actions:
             permission_classes = [permissions.IsAdminUser]
-        elif self.action in ['book', 'cancel_seat']:
+        elif self.action in ['book', 'cancel_seat', 'subscription']:
             permission_classes = [permissions.IsAuthenticated]
         else:
             permission_classes = [permissions.AllowAny]
         return [permission() for permission in permission_classes]
+
+    @action(detail=True, methods=['post', 'delete'])
+    @transaction.atomic
+    def subscription(self, request, pk=None):
+        flight = self.get_object()
+        if request.method == 'DELETE':
+            flight.subscriptions.filter(user=request.user).delete()
+            return Response({'subscribed': False})
+        if flight.status in ('departed', 'canceled'):
+            raise serializers.ValidationError({'detail': '已起飞或已取消的航班不能新增订阅'})
+        flight.subscriptions.get_or_create(user=request.user)
+        return Response({'subscribed': True})
 
     @action(detail=False, methods=['get'])
     def search(self, request):
@@ -87,11 +140,18 @@ class FlightViewSet(viewsets.ModelViewSet):
         # 记录查询结果数量
         logger.info(f"查询结果: {queryset.count()}条航班记录")
         
-        # 序列化结果
-        serializer = self.get_serializer(queryset, many=True)
-        
-        # 简化返回，不添加任何缓存控制头
-        return Response(serializer.data)
+        cabin = self._cabin_class(request) if request.query_params.get('cabin_class') else None
+        flights, inventories = [], []
+        for flight in InventoryService.with_cabin_sales(queryset):
+            remaining = InventoryService.cabin_availability(flight)
+            if cabin and remaining[cabin] < (available_seats or 1):
+                continue
+            flights.append(flight)
+            inventories.append(remaining)
+        results = self.get_serializer(flights, many=True).data
+        for data, remaining in zip(results, inventories):
+            data['cabin_seats'] = remaining
+        return Response(results)
 
     @action(detail=True, methods=['post'])
     def book(self, request, pk=None):
@@ -110,17 +170,11 @@ class FlightViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=['post'])
     def depart(self, request, pk=None):
-        flight = self.get_object()
-        flight.status = 'departed'
-        flight.save()
-        return Response(self.get_serializer(flight).data)
+        return self.set_status('departed')
 
     @action(detail=True, methods=['post'])
     def cancel_flight(self, request, pk=None):
-        flight = self.get_object()
-        flight.status = 'canceled'
-        flight.save()
-        return Response(self.get_serializer(flight).data)
+        return self.set_status('canceled')
 
     @action(detail=False, methods=['get'])
     def export_csv(self, request):
@@ -180,77 +234,25 @@ class FlightViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=['get'])
     def seats(self, request, pk=None):
-        """返回航班座位布局及占用情况
-        
-        支持 cabin_class 参数过滤舱位：
-        - first: 头等舱，1-3 排
-        - business: 商务舱，4-9 排
-        - economy: 经济舱，10-30 排（默认）
-        """
+        """按所选舱位返回实际座位，最后一排可能不满。"""
         flight = self.get_object()
-        
-        # 确保flight对象存在
-        if not flight:
-            return Response({'error': '航班不存在'}, status=status.HTTP_404_NOT_FOUND)
-            
-        rows = flight.seat_rows or 30  # 默认30排
-        per_row = flight.seats_per_row or 6  # 默认每排6个座位
-        
-        # 根据舱位类别确定座位范围
-        cabin_class = self._cabin_class(request)
-        
-        # 定义舱位对应的行范围
-        cabin_row_ranges = {
-            'first': (1, 3),      # 头等舱 1-3 排
-            'business': (4, 9),   # 商务舱 4-9 排
-            'economy': (10, 30),  # 经济舱 10-30 排
+        cabin = self._cabin_class(request)
+        layout = SeatLayout.for_flight(flight)
+        start, end = layout.zones[cabin]
+        occupied = {
+            seat.upper() for seat in flight.ticket_set.filter(status__in=['valid', 'used'])
+            .values_list('seat_number', flat=True) if seat
         }
-        
-        # 获取舱位对应的行范围，默认为经济舱
-        start_row, end_row = cabin_row_ranges.get(cabin_class, cabin_row_ranges['economy'])
-        
-        # 确保行范围不超过航班实际座位排数
-        end_row = min(end_row, rows)
-        
-        # 获取已占用座位
-        occupied_seats = []
-        tickets = Ticket.objects.filter(flight=flight, status__in=['valid', 'used'])
-        for ticket in tickets:
-            if ticket.seat_number:
-                occupied_seats.append(ticket.seat_number.upper())
-                
-        # 构建座位图（仅包含指定舱位的行）
         seat_map = []
-        for r in range(start_row, end_row + 1):
-            row_list = []
-            for c in range(per_row):
-                seat = f"{r}{chr(ord('A')+c)}"
-                taken = seat in occupied_seats
-                row_list.append({'seat': seat, 'taken': taken})
-            seat_map.append(row_list)
-        
-        # 过滤出当前舱位范围内的已占用座位
-        cabin_occupied_seats = [
-            seat for seat in occupied_seats 
-            if self._get_seat_row(seat) >= start_row and self._get_seat_row(seat) <= end_row
-        ]
-            
-        # 返回前端需要的格式
+        for row in range(start, end + 1):
+            seats = [f"{row}{chr(ord('A') + col)}" for col in range(layout.seats_in_row(row))]
+            seat_map.append([{'seat': seat, 'taken': seat in occupied} for seat in seats])
         return Response({
-            'flight_id': flight.id,
-            'seat_map': seat_map,
-            'occupied_seats': cabin_occupied_seats,
-            'cabin_class': cabin_class,
-            'rows': end_row - start_row + 1,
-            'columns': per_row,
-            'start_row': start_row,
-            'end_row': end_row
+            'flight_id': flight.id, 'seat_map': seat_map,
+            'occupied_seats': [item['seat'] for row in seat_map for item in row if item['taken']],
+            'cabin_class': cabin, 'rows': len(seat_map), 'columns': layout.columns,
+            'start_row': start, 'end_row': end,
         })
-    
-    def _get_seat_row(self, seat_number: str) -> int:
-        """从座位号中提取行号，如 '12A' -> 12"""
-        row_str = ''.join(filter(str.isdigit, seat_number))
-        return int(row_str) if row_str else 0
 
     @action(detail=True, methods=['get'])
     def fare(self, request, pk=None):
@@ -295,6 +297,7 @@ class FlightViewSet(viewsets.ModelViewSet):
         duration_minutes = int((flight.arrival_time - flight.departure_time).total_seconds() / 60)
         
         cabin_price = cabin_fare(flight, cabin_class)
+        remaining = InventoryService.cabin_availability(flight)[cabin_class]
 
         # 使用配置文件获取机场信息
         departure_info = get_airport_info(flight.departure_city)
@@ -354,8 +357,8 @@ class FlightViewSet(viewsets.ModelViewSet):
             'discount': float(flight.discount),
             
             # 座位信息
-            'availableSeats': flight.available_seats,
-            'available_seats': flight.available_seats,
+            'availableSeats': remaining,
+            'available_seats': remaining,
             
             # 航班信息
             'aircraft': flight.aircraft_type,
@@ -369,10 +372,10 @@ class FlightViewSet(viewsets.ModelViewSet):
             'baggage_allowance': flight.baggage_allowance,
             'mealService': flight.meal_service,
             'meal_service': flight.meal_service,
-            'wifi': flight.aircraft_type in ['Boeing 787', 'Airbus A350'],  # 是否有WiFi
-            'entertainment': flight.aircraft_type not in ['Boeing 737', 'Airbus A320'],  # 是否有娱乐系统
-            'powerOutlets': True,  # 是否有电源插座
-            'power_outlets': True,
+            'wifi': flight.wifi,
+            'entertainment': flight.entertainment,
+            'powerOutlets': flight.power_outlet,
+            'power_outlets': flight.power_outlet,
             'seatPitch': 31 if cabin_class == 'economy' else (38 if cabin_class == 'business' else 45),  # 座椅间距
             'seat_pitch': 31 if cabin_class == 'economy' else (38 if cabin_class == 'business' else 45),
             

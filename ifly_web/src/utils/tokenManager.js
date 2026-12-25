@@ -1,6 +1,6 @@
 /**
- * 安全的Token管理工具
- * 提供加密存储和自动过期机制
+ * 登录状态管理工具
+ * 提供本地存储和自动过期机制
  * 支持"记住我"功能：勾选时使用 localStorage（持久化），否则使用 sessionStorage（关闭浏览器失效）
  */
 
@@ -21,16 +21,12 @@ class TokenManager {
     return storageType === 'session' ? sessionStorage : localStorage
   }
 
-  /**
-   * 简单的Base64编码（不是真正的加密，但比明文好）
-   */
+  // 保留旧版 Base64 JSON 的读取方式，先把中文和代理对转成 JSON 转义序列。
   encode(data) {
-    try {
-      return btoa(JSON.stringify(data))
-    } catch (e) {
-      console.warn('编码失败:', e)
-      return data
-    }
+    const json = JSON.stringify(data).replace(/[\u0080-\uffff]/g, char =>
+      '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0')
+    )
+    return btoa(json)
   }
 
   /**
@@ -57,6 +53,7 @@ class TokenManager {
       const now = new Date().getTime()
       const expiryTime = now + expiresIn
 
+      this.clearToken()
       // 记录存储类型（始终存在 localStorage 中，用于判断）
       localStorage.setItem(this.storageTypeKey, useSession ? 'session' : 'local')
       
@@ -66,21 +63,22 @@ class TokenManager {
       // 编码存储token
       storage.setItem(this.tokenKey, this.encode(token))
       
-      // 编码存储用户信息（移除敏感信息）
-      const safeUserData = {
-        id: user.id,
-        username: user.username,
-        role: user.role,
-        email: user.email,
-        // 不存储敏感信息如密码、完整身份证号等
-      }
-      storage.setItem(this.userKey, this.encode(safeUserData))
-      
+      this.setUser(user)
+
       // 存储过期时间
       storage.setItem(this.expiryKey, expiryTime.toString())
     } catch (e) {
       console.error('存储Token失败:', e)
     }
+  }
+
+  setUser(user) {
+    this.getStorage().setItem(this.userKey, this.encode({
+      id: user.id,
+      username: user.username,
+      role: user.is_admin ? 'admin' : user.role,
+      email: user.email
+    }))
   }
 
   /**
@@ -138,7 +136,7 @@ class TokenManager {
       if (!expiryTime) return true
 
       const now = new Date().getTime()
-      return now > parseInt(expiryTime)
+      return !Number.isFinite(Number(expiryTime)) || now >= Number(expiryTime)
     } catch (e) {
       console.error('检查Token过期状态失败:', e)
       return true
@@ -170,8 +168,9 @@ class TokenManager {
     try {
       if (this.isAuthenticated()) {
         const now = new Date().getTime()
-        const newExpiryTime = now + expiresIn
         const storage = this.getStorage()
+        // 短期续期不能把“记住我”的有效期从 30 天缩短到 24 小时。
+        const newExpiryTime = Math.max(Number(storage.getItem(this.expiryKey)), now + expiresIn)
         storage.setItem(this.expiryKey, newExpiryTime.toString())
       }
     } catch (e) {

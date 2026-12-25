@@ -256,6 +256,7 @@ class PassengerInfoSerializer(serializers.Serializer):
         id_type_mapping = {
             'idcard': '身份证',
             'passport': '护照',
+            'military': '军官证',
             'other': '其他',
             '身份证': '身份证',
             '护照': '护照',
@@ -322,7 +323,9 @@ class OrderCreateSerializer(serializers.ModelSerializer):
         if seat_numbers and len(seat_numbers) != len(passengers_data):
             raise serializers.ValidationError('座位数量必须与乘客数量一致')
 
-        seat_numbers = [InventoryService.normalize_seat(flight, seat) for seat in seat_numbers]
+        if InventoryService.cabin_availability(flight)[cabin_class] < len(passengers_data):
+            raise serializers.ValidationError('所选舱位余票不足，请调整人数或选择其他舱位')
+        seat_numbers = [InventoryService.normalize_seat(flight, seat, cabin_class) for seat in seat_numbers]
         if len(set(seat_numbers)) != len(seat_numbers):
             raise serializers.ValidationError('座位号不能重复')
         base_price = cabin_fare(flight, cabin_class)

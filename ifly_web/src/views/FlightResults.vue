@@ -10,6 +10,17 @@
       </div>
     </div>
 
+    <div v-if="searchData.returnDate" class="round-trip">
+      <el-radio-group :model-value="isReturn ? 'return' : 'outbound'" @change="switchLeg" aria-label="选择行程">
+        <el-radio-button value="outbound">去程 {{ $route.query.date }}</el-radio-button>
+        <el-radio-button value="return">返程 {{ searchData.returnDate }}</el-radio-button>
+      </el-radio-group>
+      <span>去程与返程分开下单、分别支付。去程下单后可继续选返程。</span>
+    </div>
+    <div v-else-if="$route.query.after" class="round-trip">
+      <span>正在选择返程，仅显示去程计划到达后起飞的航班。</span>
+    </div>
+
     <div class="main-content">
       <!-- 筛选侧边栏 -->
       <transition name="slide-fade">
@@ -40,7 +51,8 @@
           <h3>没有查询到航班</h3>
           <p>{{ error ? '获取航班数据失败，请稍后重试' : '请尝试调整搜索条件或选择其他日期' }}</p>
           <el-button v-if="error" type="primary" @click="fetchFlights">重试</el-button>
-          <el-button v-else type="primary" @click="resetFilters">重置筛选条件</el-button>
+          <el-button v-else-if="flights.length" type="primary" @click="resetFilters">重置筛选条件</el-button>
+          <el-button v-else type="primary" @click="backToSearch">修改搜索条件</el-button>
         </div>
       </div>
     </div>
@@ -52,7 +64,8 @@ import FlightFilters from '@/components/flights/FlightFilters.vue'
 import FlightCard from '@/components/flights/FlightCard.vue'
 import FlightListHeader from '@/components/flights/FlightListHeader.vue'
 import api from '@/services/api'
-import { ref, onMounted, onUnmounted } from 'vue'
+import { shanghaiTime } from '@/utils/flightDisplay'
+import { computed, ref, watch, onMounted, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 export default {
@@ -66,17 +79,21 @@ export default {
     const route = useRoute()
     const router = useRouter()
 
-    const searchData = ref({
-      departureCity: '',
-      arrivalCity: '',
-      departureDate: '',
-      returnDate: null,
-      passengerCount: 1,
-      cabinClass: 'economy',
-      adultCount: 1,
-      childCount: 0,
-      infantCount: 0
+    const isReturn = computed(() => Boolean(route.query.returnDate) && route.query.leg === 'return')
+    const searchData = computed(() => {
+      const q = route.query
+      const count = Number(q.passengers)
+      return {
+        departureCity: (isReturn.value ? q.to : q.from) || '北京',
+        arrivalCity: (isReturn.value ? q.from : q.to) || '上海',
+        departureDate: (isReturn.value ? q.returnDate : q.date) || shanghaiTime(new Date()).slice(0, 10),
+        returnDate: q.returnDate || null,
+        passengerCount: Number.isInteger(count) && count > 0 && count <= 9 ? count : 1,
+        cabinClass: q.cabin || 'economy'
+      }
     })
+    const switchLeg = leg => router.replace({ name: 'flights', query: { ...route.query, leg } })
+    let requestId = 0
 
     const flights = ref([])
     const filteredFlights = ref([])
@@ -97,24 +114,6 @@ export default {
     const showFilters = ref(false)
     const windowWidth = ref(window.innerWidth)
 
-    // 从路由参数获取搜索数据
-    if (route.query) {
-      console.log('路由查询参数:', route.query);
-
-      searchData.value = {
-        departureCity: route.query.from || '北京',
-        arrivalCity: route.query.to || '上海',
-        departureDate: route.query.date || new Date(),
-        returnDate: route.query.returnDate || null,
-        passengerCount: parseInt(route.query.passengers) || 1,
-        cabinClass: route.query.cabin || 'economy',
-        adultCount: parseInt(route.query.passengers) || 1,
-        childCount: 0,
-        infantCount: 0
-      }
-      console.log('设置搜索数据:', searchData.value);
-    }
-
     // 检查是否为移动设备
     const checkDevice = () => {
       isMobile.value = window.innerWidth < 768
@@ -132,7 +131,9 @@ export default {
 
     // 加载航班数据
     const fetchFlights = async () => {
+      const id = ++requestId
       isLoading.value = true
+      availableAirlines.value = []
       error.value = null
       flights.value = []
       filteredFlights.value = []
@@ -140,13 +141,19 @@ export default {
       console.log('开始获取航班数据...')
 
       try {
-        const responseData = await api.flights.search({
+        const result = await api.flights.search({
           departure_city: searchData.value.departureCity,
           arrival_city: searchData.value.arrivalCity,
           departure_date: formatDateForAPI(searchData.value.departureDate),
+          cabin_class: searchData.value.cabinClass,
           available_seats: searchData.value.passengerCount
         })
 
+        if (id !== requestId) return
+        const after = Date.parse(route.query.after)
+        const responseData = Number.isFinite(after)
+          ? result.filter(flight => Date.parse(flight.departure_time) > after)
+          : result
         // 处理航班数据
         if (responseData && Array.isArray(responseData) && responseData.length > 0) {
           // 处理航班数据，确保格式一致
@@ -176,6 +183,8 @@ export default {
               price: flight.price,
               discount: flight.discount ?? 1,
               cabinFares: flight.cabin_fares,
+              cabinSeats: flight.cabin_seats,
+              passengerCount: searchData.value.passengerCount,
               availableSeats: flight.available_seats || flight.availableSeats || 0,
               aircraftType: flight.aircraft_type || flight.aircraftType,
               mealService: flight.meal_service ?? flight.mealService ?? false,
@@ -198,7 +207,7 @@ export default {
           availableAirlines.value = airlines.map(name => {
             return {
               name,
-              code: name && typeof name === 'string' ? name.substring(0, 2).toUpperCase() : 'NA'
+              code: name
             }
           })
           filters.value.airlines = availableAirlines.value.map(a => a.code)
@@ -212,17 +221,18 @@ export default {
         }
 
       } catch (err) {
+        if (id !== requestId) return
         console.error('获取航班数据失败', err)
         error.value = '获取航班数据失败，请稍后再试'
       } finally {
-        isLoading.value = false
+        if (id === requestId) isLoading.value = false
       }
     }
 
     // 其他方法保持不变
     const formatDate = (dateStr) => {
       if (!dateStr) return ''
-      const date = new Date(dateStr)
+      const date = new Date(String(dateStr).length === 10 ? dateStr + 'T00:00:00' : dateStr)
       const options = { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' }
       return date.toLocaleDateString('zh-CN', options)
     }
@@ -264,9 +274,7 @@ export default {
         const isPriceInRange = actualPrice >= priceRange[0] && actualPrice <= priceRange[1]
 
         // 按航空公司筛选
-        const airlineCode = flight.airlineName && typeof flight.airlineName === 'string' ?
-          flight.airlineName.substring(0, 2).toUpperCase() : 'NA'
-        const isAirlineSelected = airlines.includes(airlineCode)
+        const isAirlineSelected = airlines.includes(flight.airlineName)
 
         // 直飞筛选
         const isDirectMatch = !directOnly || flight.directFlight
@@ -365,13 +373,15 @@ export default {
         params: { flightId: flight.id },
         query: {
           class: flight.selectedClass || 'economy',
-          passengers: searchData.value.passengerCount || 1
+          passengers: searchData.value.passengerCount || 1,
+          returnDate: !isReturn.value && searchData.value.returnDate ? searchData.value.returnDate : undefined
         }
       })
     }
 
     const backToSearch = () => {
-      router.push('/')
+      const { from, to, date, returnDate, passengers, cabin } = route.query
+      router.push({ name: 'home', query: { from, to, date, returnDate, passengers, cabin } })
     }
 
     const handleResize = () => {
@@ -397,6 +407,14 @@ export default {
     }
 
     // 在组件挂载时加载航班数据
+    watch(() => route.fullPath, () => {
+      if (route.name === 'flights') {
+        filters.value.departureTimeRange = [0, 24]
+        filters.value.hasDiscount = false
+        filters.value.directOnly = false
+        fetchFlights()
+      }
+    })
     onMounted(() => {
       window.addEventListener('resize', handleResize)
       fetchFlights()
@@ -404,7 +422,7 @@ export default {
     onUnmounted(() => window.removeEventListener('resize', handleResize))
 
     return {
-      searchData,
+      searchData, isReturn, switchLeg,
       flights,
       filteredFlights,
       isLoading,
@@ -439,6 +457,16 @@ export default {
 </script>
 
 <style scoped>
+.round-trip {
+  display: flex;
+  align-items: center;
+  gap: 12px 24px;
+  flex-wrap: wrap;
+  padding: 18px clamp(14px, 4vw, 40px) 0;
+  font-size: 14px;
+  color: #415d75;
+}
+.round-trip .el-radio-group { gap: 6px 0; }
 .flight-results {
   background-color: #f5f9fc;
   min-height: 100vh;

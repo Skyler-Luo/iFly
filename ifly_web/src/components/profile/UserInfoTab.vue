@@ -45,7 +45,7 @@
                   <el-button size="small" type="primary">上传头像</el-button>
                 </el-upload>
                 <el-button
-                  v-if="form.avatar"
+                  v-if="avatarPreview"
                   size="small"
                   type="danger"
                   @click="removeAvatar"
@@ -133,7 +133,7 @@
 </template>
 
 <script>
-import { ref, reactive, onMounted, computed } from 'vue'
+import { ref, reactive, watch, computed } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Loading } from '@element-plus/icons-vue'
 import api from '@/services/api'
@@ -169,16 +169,13 @@ export default {
       avatar: ''
     })
 
-    // 头像预览
-    const avatarPreview = computed(() => {
-      if (avatarFile.value) {
-        return URL.createObjectURL(avatarFile.value)
-      }
-      if (form.avatar) {
-        return form.avatar
-      }
-      return 'https://cube.elemecdn.com/3/7c/3ea6beec64369c2642b92c6726f1epng.png'
+    const previewUrl = ref('')
+    watch(avatarFile, (file, oldFile, onCleanup) => {
+      const url = file ? URL.createObjectURL(file) : ''
+      previewUrl.value = url
+      if (url) onCleanup(() => URL.revokeObjectURL(url))
     })
+    const avatarPreview = computed(() => previewUrl.value || form.avatar || '')
 
     // 表单验证规则
     const rules = {
@@ -203,7 +200,7 @@ export default {
       if (props.user) {
         Object.keys(form).forEach(key => {
           if (props.user[key] !== undefined) {
-            form[key] = props.user[key]
+            form[key] = props.user[key] ?? ''
           }
         })
 
@@ -216,9 +213,9 @@ export default {
 
     // 处理头像上传
     const handleAvatarChange = file => {
-      const isImage = file.raw.type.startsWith('image/')
+      const isImage = ['image/jpeg', 'image/png', 'image/gif'].includes(file.raw.type)
       if (!isImage) {
-        ElMessage.error('只能上传图片文件！')
+        ElMessage.error('请选择 JPG、PNG 或 GIF 图片')
         return
       }
 
@@ -237,78 +234,47 @@ export default {
       form.avatar = ''
     }
 
-    // 提交表单
     const submitForm = async () => {
-      if (!formRef.value) return
-
+      if (!formRef.value || submitting.value || !props.user.id) return
+      submitting.value = true
       try {
-        await formRef.value.validate()
-
-        submitting.value = true
-
-        // 处理头像上传
-        if (avatarFile.value) {
-          avatarUploading.value = true
-
-          try {
-            // 使用Base64方式上传（进度是即时的）
-            const reader = new FileReader()
-            reader.readAsDataURL(avatarFile.value)
-
-            const base64Avatar = await new Promise((resolve, reject) => {
-              reader.onload = () => resolve(reader.result)
-              reader.onerror = error => reject(error)
-            })
-
-            // 上传头像
-            const avatarResponse = await api.auth.updateProfile({
-              avatar: base64Avatar
-            })
-
-            // 更新表单中的头像URL
-            if (avatarResponse && avatarResponse.avatar_url) {
-              form.avatar = avatarResponse.avatar_url
-            }
-
-            avatarFile.value = null
-          } catch (error) {
-            console.error('头像上传失败:', error)
-            ElMessage.error('头像上传失败')
-          } finally {
-            avatarUploading.value = false
-          }
-        }
-
-        // 更新个人资料
-        const response = await api.auth.updateProfile({
+        if (!await formRef.value.validate().catch(() => false)) return
+        const data = {
           real_name: form.real_name,
           phone: form.phone,
-          id_card: form.id_card,
+          id_card: form.id_card.trim() || null,
           gender: form.gender,
           address: form.address
-        })
-
-        if (response) {
-          ElMessage.success('个人信息更新成功')
-          emit('update-success')
         }
+        if (avatarFile.value) {
+          avatarUploading.value = true
+          const reader = new FileReader()
+          data.avatar = await new Promise((resolve, reject) => {
+            reader.onload = () => resolve(reader.result)
+            reader.onerror = () => reject(reader.error)
+            reader.readAsDataURL(avatarFile.value)
+          })
+        } else if (!form.avatar && (props.user.avatar || props.user.avatar_url)) {
+          data.avatar = null
+        }
+        // 头像和资料一次提交，避免头像上传失败后仍显示保存成功。
+        const response = await api.auth.updateProfile(data)
+        emit('update-success', response)
+        ElMessage.success('个人信息更新成功')
       } catch (error) {
-        console.error('表单验证或提交失败:', error)
-        ElMessage.error('请检查表单填写是否正确')
+        if (error.status == null) ElMessage.error('无法读取头像或保存资料，请重试')
       } finally {
+        avatarUploading.value = false
         submitting.value = false
       }
     }
 
-    // 重置表单
     const resetForm = () => {
       avatarFile.value = null
       updateFormWithUserData()
+      formRef.value?.clearValidate()
     }
-
-    onMounted(() => {
-      updateFormWithUserData()
-    })
+    watch(() => props.user, resetForm, { immediate: true })
 
     return {
       formRef,

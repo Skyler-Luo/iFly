@@ -28,7 +28,7 @@
         <div class="filter-group">
             <h4>航空公司</h4>
             <el-checkbox-group v-model="localFilters.airlines" @change="applyFilters">
-                <el-checkbox v-for="airline in availableAirlines" :key="airline.code" :label="airline.code">
+                <el-checkbox v-for="airline in availableAirlines" :key="airline.code" :value="airline.code">
                     {{ airline.name }}
                 </el-checkbox>
             </el-checkbox-group>

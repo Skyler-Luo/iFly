@@ -3,78 +3,104 @@ from payments.services import cancel_order, change_order_status
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from rest_framework.permissions import IsAdminUser
+from rest_framework.permissions import IsAdminUser as IsStaffUser
+from django.db import transaction
+from accounts.permissions import IsAdminUser
+from accounts.views import UserManagementViewSet
+from core.utils import mask_id_number
+from core.pagination import ClientPageNumberPagination
+from flight.pricing import AIRPORT_FEE, FUEL_FEE, CABIN_MULTIPLIERS
+from flight.views import FlightWriteMixin
+from notifications.models import Notification
+from notifications.services import create_notification
 from django_filters.rest_framework import DjangoFilterBackend
 from flight.models import Flight
 from accounts.models import User
-from booking.models import Order
-from flight.serializers import FlightSerializer
-from accounts.serializers import UserSerializer
+from booking.models import Order, Ticket
+from flight.serializers import FareSerializer, FlightSerializer
 from booking.serializers import OrderSerializer
 from core.services import SettingsService
 from core.serializers import BusinessRulesSerializer
 
 
-class AdminFlightViewSet(viewsets.ModelViewSet):
+class NoticeSerializer(serializers.Serializer):
+    title = serializers.CharField(max_length=100)
+    message = serializers.CharField()
+    type = serializers.ChoiceField(choices=Notification.NOTIF_TYPE_CHOICES, default='system')
+
+
+class AdminFlightViewSet(FlightWriteMixin, viewsets.ModelViewSet):
     """
     管理员航班管理API
     """
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsStaffUser | IsAdminUser]
     queryset = Flight.objects.all().order_by('-departure_time')
     serializer_class = FlightSerializer
-    filter_backends = [DjangoFilterBackend, filters.SearchFilter]
+    filter_backends = [DjangoFilterBackend, filters.SearchFilter, filters.OrderingFilter]
     filterset_fields = ['status']
-    search_fields = ['flight_number', 'departure_city', 'arrival_city']
-    pagination_class = None  # 禁用分页，返回所有航班
+    search_fields = ['flight_number', 'airline_name', 'departure_city', 'arrival_city']
+    ordering_fields = ['id', 'flight_number', 'departure_city', 'arrival_city', 'departure_time',
+                       'arrival_time', 'capacity', 'available_seats', 'status']
+    ordering = ['-departure_time', '-id']
+    pagination_class = ClientPageNumberPagination
 
     def get_queryset(self):
         queryset = super().get_queryset()
         # 支持日期过滤
         date = self.request.query_params.get('date')
         if date:
-            queryset = queryset.filter(departure_time__date=date)
+            queryset = queryset.filter(departure_time__date=serializers.DateField().run_validation(date))
         return queryset
 
     @action(detail=True, methods=['patch'])
     def status(self, request, pk=None):
-        flight = self.get_object()
-        status_value = request.data.get('status')
-        if status_value:
-            flight.status = status_value
-            flight.save()
-            return Response({'status': 'flight status updated'})
-        return Response({'error': 'No status provided'}, status=status.HTTP_400_BAD_REQUEST)
-    
+        return self.set_status(request.data.get('status'))
+
     @action(detail=True, methods=['get'])
     def passengers(self, request, pk=None):
         flight = self.get_object()
-        # 获取航班乘客的逻辑
-        # 这里需要根据实际数据模型补充实现
-        return Response({'message': 'Passenger list functionality will be implemented'})
-    
+        tickets = Ticket.objects.filter(
+            flight=flight, order__status__in=['paid', 'completed'], status__in=['valid', 'used']
+        ).select_related('order').order_by('passenger_name', 'pk')
+        return Response({
+            'flight': self.get_serializer(flight).data,
+            'passengers': [{
+                'id': ticket.pk,
+                'order_id': ticket.order_id,
+                'order_number': ticket.order.order_number,
+                'ticket_number': ticket.ticket_number,
+                'passenger_name': ticket.passenger_name,
+                'passenger_id_number': mask_id_number(ticket.passenger_id_number),
+                'cabin_class': ticket.cabin_class,
+                'seat_number': ticket.seat_number,
+                'checked_in': ticket.checked_in,
+                'status': ticket.status,
+            } for ticket in tickets],
+        })
+
     @action(detail=True, methods=['get', 'put'])
+    @transaction.atomic
     def pricing(self, request, pk=None):
         flight = self.get_object()
-        if request.method == 'GET':
-            # 获取价格信息
-            return Response({'price': flight.price, 'discounted_price': flight.discounted_price})
-        elif request.method == 'PUT':
-            # 更新价格信息
-            price = request.data.get('price')
-            if price:
-                flight.price = price
-                flight.save()
-                return Response({'status': 'pricing updated'})
-            return Response({'error': 'No price provided'}, status=status.HTTP_400_BAD_REQUEST)
+        if request.method == 'PUT':
+            serializer = FareSerializer(flight, data=request.data, partial=True)
+            serializer.is_valid(raise_exception=True)
+            serializer.save()
+        data = self.get_serializer(flight).data
+        data.update({
+            'discounted_price': data['cabin_fares']['economy'],
+            'cabin_multipliers': CABIN_MULTIPLIERS,
+            'airport_fee': AIRPORT_FEE,
+            'fuel_fee': FUEL_FEE,
+        })
+        return Response(data)
 
 
-class AdminUserViewSet(viewsets.ModelViewSet):
-    """
-    管理员用户管理API
-    """
-    permission_classes = [IsAdminUser]
+class AdminUserViewSet(UserManagementViewSet):
+    """管理员用户管理 API。"""
+
+    permission_classes = [IsStaffUser | IsAdminUser]
     queryset = User.objects.all().order_by('-date_joined')
-    serializer_class = UserSerializer
     filter_backends = [DjangoFilterBackend, filters.SearchFilter]
     filterset_fields = ['role', 'is_active']
     search_fields = ['username', 'email', 'phone']
@@ -94,43 +120,43 @@ class AdminUserViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=['patch'])
     def status(self, request, pk=None):
-        user = self.get_object()
-        status_value = request.data.get('status')
-        if status_value:
-            user.is_active = (status_value == 'active')
-            user.save()
-            return Response({'status': 'user status updated'})
-        return Response({'error': 'No status provided'}, status=status.HTTP_400_BAD_REQUEST)
-    
+        value = serializers.ChoiceField(choices=['active', 'inactive']).run_validation(
+            request.data.get('status')
+        )
+        serializer = self.get_serializer(self.get_object(), data={'is_active': value == 'active'}, partial=True)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return Response(serializer.data)
+
     @action(detail=True, methods=['post'])
     def reset_password(self, request, pk=None):
-        user = self.get_object()
-        return Response({'status': 'password reset email sent'})
-    
+        serializer = self.get_serializer(
+            self.get_object(), data={'password': request.data.get('password')}, partial=True
+        )
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return Response({'status': 'password updated'})
+
     @action(detail=True, methods=['get'])
     def orders(self, request, pk=None):
-        user = self.get_object()
-        orders = Order.objects.filter(user=user).order_by('-created_at')
-        serializer = OrderSerializer(orders, many=True)
-        return Response(serializer.data)
-    
+        orders = self.get_object().orders.prefetch_related('tickets__flight').order_by('-created_at')
+        return Response(OrderSerializer(orders, many=True).data)
+
     @action(detail=True, methods=['post'])
     def send_notification(self, request, pk=None):
         user = self.get_object()
-        message = request.data.get('message')
-        if not message:
-            return Response({'error': 'No message provided'}, status=status.HTTP_400_BAD_REQUEST)
-        
-        # 发送通知的逻辑
-        # 示例: Notification.objects.create(user=user, message=message)
-        return Response({'status': 'notification sent'})
+        serializer = NoticeSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        notice = create_notification(user, data['title'], data['message'], data['type'])
+        return Response({'id': notice.pk, 'status': 'notification sent'}, status=status.HTTP_201_CREATED)
 
 
 class AdminOrderViewSet(viewsets.ReadOnlyModelViewSet):
     """
     管理员订单管理API
     """
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsStaffUser | IsAdminUser]
     queryset = Order.objects.all().order_by('-created_at')
     serializer_class = OrderSerializer
     filter_backends = [DjangoFilterBackend, filters.SearchFilter]
@@ -143,7 +169,7 @@ class AdminOrderViewSet(viewsets.ReadOnlyModelViewSet):
         # 支持日期过滤
         date = self.request.query_params.get('date')
         if date:
-            queryset = queryset.filter(created_at__date=date)
+            queryset = queryset.filter(created_at__date=serializers.DateField().run_validation(date))
         return queryset
 
     @action(detail=True, methods=['patch'])
@@ -163,15 +189,16 @@ class AdminOrderViewSet(viewsets.ReadOnlyModelViewSet):
     @action(detail=True, methods=['get'])
     def payment(self, request, pk=None):
         order = self.get_object()
-        # 获取支付信息逻辑
-        payment_info = {
-            'id': order.id,
-            'amount': order.total_price,
-            'status': order.status,
-            'payment_method': order.payment_method or 'Unknown',
-            'payment_time': order.paid_at
-        }
-        return Response(payment_info)
+        payment = getattr(order, 'payment', None)
+        return Response({
+            'id': payment.pk if payment else None,
+            'order_number': order.order_number,
+            'amount': payment.amount if payment else order.total_price,
+            'status': payment.status if payment else None,
+            'payment_method': payment.method if payment else order.payment_method,
+            'payment_time': order.paid_at,
+            'transaction_id': payment.transaction_id if payment else None,
+        })
 
 
 class SiteSettingsView(APIView):
@@ -184,7 +211,7 @@ class SiteSettingsView(APIView):
     - 1.4: 设置更新后立即生效
     - 1.5: 验证 URL 格式
     """
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsStaffUser]
     
     def get(self, request):
         """
@@ -220,7 +247,7 @@ class BusinessRulesView(APIView):
     - 2.4: 配置值机开放时间（起飞前小时数）
     - 2.5: 更新时记录变更历史（管理员用户和时间戳）
     """
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsStaffUser]
     
     def get(self, request):
         """
@@ -251,7 +278,7 @@ class SettingsHistoryView(APIView):
     - 记录业务规则变更的管理员用户和时间戳
     - 支持按分类过滤历史记录
     """
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsStaffUser]
     
     def get(self, request):
         """

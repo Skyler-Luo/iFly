@@ -1,16 +1,39 @@
 import datetime
 import random
+from decimal import Decimal, ROUND_HALF_UP
 
 from django.db.models import Sum, Count, Avg, F
 from django.db.models.functions import TruncDay, TruncWeek, TruncMonth
 from django.utils.timezone import localdate, make_aware, now
-from rest_framework import permissions
+from rest_framework import permissions, serializers
 from rest_framework.response import Response
+
 from rest_framework.views import APIView
+
+from accounts.permissions import is_app_admin
 
 from accounts.models import User
 from booking.models import Order, Ticket
 from flight.models import Flight
+from .services import ticket_sales
+
+
+def sales_period(params):
+    """日期选择器的结束日期包含全天，ISO 时间则保留请求的时刻。"""
+    def parse(field, end=False):
+        raw = params.get(field)
+        if not raw:
+            return None
+        if isinstance(raw, str) and len(raw) == 10:
+            day = serializers.DateField().run_validation(raw)
+            return make_aware(datetime.datetime.combine(day, datetime.time.max if end else datetime.time.min))
+        return serializers.DateTimeField().run_validation(raw)
+
+    start, end = parse('start_date'), parse('end_date', True)
+    if start and end and start > end:
+        raise serializers.ValidationError({'detail': '开始日期不能晚于结束日期'})
+    return start, end
+
 
 class AnalyticsOverview(APIView):
     """提供数据分析与报表概览接口，仅管理员可访问"""
@@ -18,7 +41,7 @@ class AnalyticsOverview(APIView):
 
     def get(self, request):
         user = request.user
-        if not hasattr(user, 'role') or user.role != 'admin':
+        if not is_app_admin(user):
             return Response({'detail': '权限不足'}, status=403)
         
         # 获取时间周期参数
@@ -189,7 +212,7 @@ class FlightAnalytics(APIView):
     
     def get(self, request):
         user = request.user
-        if not hasattr(user, 'role') or user.role != 'admin':
+        if not is_app_admin(user):
             return Response({'detail': '权限不足'}, status=403)
             
         # 获取时间范围参数
@@ -247,7 +270,7 @@ class RevenueAnalytics(APIView):
     
     def get(self, request):
         user = request.user
-        if not hasattr(user, 'role') or user.role != 'admin':
+        if not is_app_admin(user):
             return Response({'detail': '权限不足'}, status=403)
             
         # 获取时间范围参数
@@ -297,7 +320,7 @@ class BusinessIntelligence(APIView):
     
     def get(self, request):
         user = request.user
-        if not hasattr(user, 'role') or user.role != 'admin':
+        if not is_app_admin(user):
             return Response({'detail': '权限不足'}, status=403)
             
         # 获取时间范围参数
@@ -353,7 +376,7 @@ class DataVisualization(APIView):
     
     def get(self, request):
         user = request.user
-        if not hasattr(user, 'role') or user.role != 'admin':
+        if not is_app_admin(user):
             return Response({'detail': '权限不足'}, status=403)
             
         # 各个城市出发/到达的航班数
@@ -470,7 +493,7 @@ class SystemLog(APIView):
     
     def get(self, request):
         user = request.user
-        if not hasattr(user, 'role') or user.role != 'admin':
+        if not is_app_admin(user):
             return Response({'detail': '权限不足'}, status=403)
         
         # 获取筛选参数
@@ -646,7 +669,7 @@ class SalesTrend(APIView):
     
     def get(self, request):
         user = request.user
-        if not hasattr(user, 'role') or user.role != 'admin':
+        if not is_app_admin(user):
             return Response({'detail': '权限不足'}, status=403)
         
         # 获取时间范围参数
@@ -709,7 +732,7 @@ class UserAnalytics(APIView):
     
     def get(self, request):
         user = request.user
-        if not hasattr(user, 'role') or user.role != 'admin':
+        if not is_app_admin(user):
             return Response({'detail': '权限不足'}, status=403)
         
         # 用户年龄分布 - 从 Passenger.birth_date 计算真实年龄
@@ -836,7 +859,7 @@ class FlightVisualization(APIView):
     
     def get(self, request):
         user = request.user
-        if not hasattr(user, 'role') or user.role != 'admin':
+        if not is_app_admin(user):
             return Response({'detail': '权限不足'}, status=403)
         
         # 获取航线载客率数据 - 使用真实数据
@@ -895,62 +918,51 @@ class FlightVisualization(APIView):
         })
 
 class RouteAnalytics(APIView):
-    """航线收益分析接口"""
+    """按有效机票票面收入统计前十条航线。仅使用用户显式提供的成本率做测算。"""
     permission_classes = [permissions.IsAuthenticated]
-    
+
     def get(self, request):
-        user = request.user
-        if not hasattr(user, 'role') or user.role != 'admin':
+        if not is_app_admin(request.user):
             return Response({'detail': '权限不足'}, status=403)
-        
-        # 获取分析指标参数(revenue, profit, roi)
-        metric = request.query_params.get('metric', 'revenue')
-        
-        # 获取热门航线数据
-        routes = Flight.objects.values('departure_city', 'arrival_city').annotate(
-            flight_count=Count('id'),
-            revenue=Sum(F('price') * (F('capacity') - F('available_seats')))
-        ).order_by('-flight_count')[:10]  # 取前10条热门航线
-        
-        # 处理不同指标
-        route_data = []
+
+        params = request.query_params
+        metric = params.get('metric', 'revenue')
+        if metric not in ('revenue', 'profit', 'roi'):
+            return Response({'detail': '不支持的航线指标'}, status=400)
+        rate = None
+        if params.get('cost_percent'):
+            rate = serializers.DecimalField(
+                max_digits=7, decimal_places=2, min_value=Decimal('0.01')
+            ).run_validation(params['cost_percent'])
+        if metric != 'revenue' and rate is None:
+            return Response({'detail': '测算利润或 ROI 需要提供成本率'}, status=400)
+
+        departure, arrival = 'tickets__flight__departure_city', 'tickets__flight__arrival_city'
+        routes = ticket_sales(*sales_period(params)).values(departure, arrival).annotate(
+            flights=Count('tickets__flight', distinct=True), revenue=Sum('tickets__price')
+        ).order_by('-revenue', departure, arrival)[:10]
+
+        def rounded(n):
+            return n.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+
+        rows = []
         for route in routes:
-            # 模拟成本数据（实际应该来自数据库）
-            # 假设成本为收入的60%-80%（不同航线成本率不同）
-            import random
-            cost_ratio = random.uniform(0.6, 0.8)
-            cost = float(route['revenue']) * cost_ratio if route['revenue'] else 0
-            profit = float(route['revenue']) - cost if route['revenue'] else 0
-            roi = (profit / cost) * 100 if cost > 0 else 0
-            
-            route_name = f"{route['departure_city']}-{route['arrival_city']}"
-            
-            if metric == 'profit':
-                route_data.append({
-                    'route': route_name,
-                    'value': round(profit, 2),
-                    'flights': route['flight_count']
-                })
-            elif metric == 'roi':
-                route_data.append({
-                    'route': route_name,
-                    'value': round(roi, 2),
-                    'flights': route['flight_count']
-                })
-            else:  # 默认revenue
-                route_data.append({
-                    'route': route_name,
-                    'value': float(route['revenue']) if route['revenue'] else 0,
-                    'flights': route['flight_count']
-                })
-        
-        # 按指标值排序
-        route_data.sort(key=lambda x: x['value'], reverse=True)
-        
-        return Response({
-            'metric': metric,
-            'route_data': route_data
-        })
+            revenue = rounded(route['revenue'])
+            row = {
+                'route': f"{route[departure]}-{route[arrival]}",
+                'flights': route['flights'], 'revenue': float(revenue),
+                'profit': None, 'roi': None
+            }
+            if rate is not None:
+                cost = rounded(revenue * rate / 100)
+                profit = revenue - cost
+                row['profit'] = float(profit)
+                if cost:
+                    row['roi'] = float(rounded(profit * 100 / cost))
+            row['value'] = row[metric]
+            rows.append(row)
+        return Response({'metric': metric, 'cost_percent': rate, 'route_data': rows})
+
 
 class SalesAnalytics(APIView):
     """销售分析接口"""
@@ -958,7 +970,7 @@ class SalesAnalytics(APIView):
     
     def get(self, request):
         user = request.user
-        if not hasattr(user, 'role') or user.role != 'admin':
+        if not is_app_admin(user):
             return Response({'detail': '权限不足'}, status=403)
         
         # 获取时间范围参数
@@ -1042,7 +1054,7 @@ class CustomerSegments(APIView):
     
     def get(self, request):
         user = request.user
-        if not hasattr(user, 'role') or user.role != 'admin':
+        if not is_app_admin(user):
             return Response({'detail': '权限不足'}, status=403)
         
         # 基于 Order.total_price 聚合计算每个用户的消费总额
@@ -1145,7 +1157,7 @@ class CustomerLoyalty(APIView):
     
     def get(self, request):
         user = request.user
-        if not hasattr(user, 'role') or user.role != 'admin':
+        if not is_app_admin(user):
             return Response({'detail': '权限不足'}, status=403)
         
         # 获取时间范围参数
@@ -1280,7 +1292,7 @@ class RouteMap(APIView):
     
     def get(self, request):
         user = request.user
-        if not hasattr(user, 'role') or user.role != 'admin':
+        if not is_app_admin(user):
             return Response({'detail': '权限不足'}, status=403)
         
         # 获取所有航线数据
@@ -1368,7 +1380,7 @@ class PivotData(APIView):
     
     def get(self, request):
         user = request.user
-        if not hasattr(user, 'role') or user.role != 'admin':
+        if not is_app_admin(user):
             return Response({'detail': '权限不足'}, status=403)
         
         # 获取维度和指标参数
@@ -1541,7 +1553,7 @@ class RealtimeData(APIView):
     
     def get(self, request):
         user = request.user
-        if not hasattr(user, 'role') or user.role != 'admin':
+        if not is_app_admin(user):
             return Response({'detail': '权限不足'}, status=403)
         
         # 在实际应用中，应该从缓存或实时计算获取这些数据
@@ -1621,7 +1633,7 @@ class MultiDimensionAnalysisView(APIView):
     def post(self, request):
         """POST /api/analytics/business-intelligence/multi-dimension/"""
         user = request.user
-        if not hasattr(user, 'role') or user.role != 'admin':
+        if not is_app_admin(user):
             return Response({'detail': '权限不足'}, status=403)
         
         from .services import MultiDimensionAnalytics
@@ -1629,11 +1641,13 @@ class MultiDimensionAnalysisView(APIView):
         # 解析请求参数
         dimensions = request.data.get('dimensions', ['time'])
         metrics = request.data.get('metrics', ['revenue', 'order_count'])
-        start_date = self._parse_date(request.data.get('start_date'))
-        end_date = self._parse_date(request.data.get('end_date'))
+        start_date, end_date = sales_period(request.data)
         time_granularity = request.data.get('time_granularity', 'month')
         
-        # 验证维度参数
+        if not isinstance(dimensions, list) or not dimensions or not isinstance(metrics, list) or not metrics:
+            return Response({'detail': '请指定分析维度和指标列表'}, status=400)
+        if time_granularity not in ('day', 'week', 'month', 'quarter', 'year'):
+            return Response({'detail': '不支持的时间粒度'}, status=400)
         valid_dimensions = ['time', 'route', 'cabin_class', 'user_segment']
         for dim in dimensions:
             if dim not in valid_dimensions:
@@ -1663,21 +1677,6 @@ class MultiDimensionAnalysisView(APIView):
         
         return Response(result)
     
-    def _parse_date(self, date_str):
-        """解析日期字符串为 datetime 对象"""
-        if not date_str:
-            return None
-        
-        try:
-            # 尝试解析 ISO 格式
-            if 'T' in str(date_str):
-                return datetime.datetime.fromisoformat(str(date_str).replace('Z', '+00:00'))
-            # 尝试解析 YYYY-MM-DD 格式
-            return datetime.datetime.strptime(str(date_str), '%Y-%m-%d')
-        except (ValueError, TypeError):
-            return None
-
-
 
 class PivotDataView(APIView):
     """
@@ -1699,7 +1698,7 @@ class PivotDataView(APIView):
     def post(self, request):
         """POST /api/analytics/pivot-data/"""
         user = request.user
-        if not hasattr(user, 'role') or user.role != 'admin':
+        if not is_app_admin(user):
             return Response({'detail': '权限不足'}, status=403)
         
         from .services import PivotTableEngine
@@ -1760,7 +1759,7 @@ class PivotExportView(APIView):
     def post(self, request):
         """POST /api/analytics/pivot-data/export/"""
         user = request.user
-        if not hasattr(user, 'role') or user.role != 'admin':
+        if not is_app_admin(user):
             return Response({'detail': '权限不足'}, status=403)
         
         from django.http import HttpResponse
@@ -1826,15 +1825,13 @@ class TrendsView(APIView):
     def get(self, request):
         """GET /api/analytics/business-intelligence/trends/"""
         user = request.user
-        if not hasattr(user, 'role') or user.role != 'admin':
+        if not is_app_admin(user):
             return Response({'detail': '权限不足'}, status=403)
         
+        start_date, end_date = sales_period(request.query_params)
         try:
             from .services import MultiDimensionAnalytics, TrendAnalyzer
-            
-            # 解析查询参数
-            start_date = self._parse_date(request.query_params.get('start_date'))
-            end_date = self._parse_date(request.query_params.get('end_date'))
+
             metric = request.query_params.get('metric', 'revenue')
             
             try:
@@ -1888,9 +1885,14 @@ class TrendsView(APIView):
             # 获取去年同期数据
             yoy_data = []
             if start_date and end_date:
-                prev_start = start_date.replace(year=start_date.year - 1)
-                prev_end = end_date.replace(year=end_date.year - 1)
-                
+                def previous_year(value):
+                    try:
+                        return value.replace(year=value.year - 1)
+                    except ValueError:  # 闰年 2 月 29 日
+                        return value.replace(year=value.year - 1, day=28)
+
+                prev_start = previous_year(start_date)
+                prev_end = previous_year(end_date)
                 prev_data = analytics.analyze(
                     dimensions=['time'],
                     metrics=['revenue', 'order_count'],
@@ -1899,13 +1901,15 @@ class TrendsView(APIView):
                     time_granularity='day',
                 )
                 
-                prev_items = prev_data.get('data', [])
-                for item in prev_items:
-                    if 'time_period' in item:
-                        item['period'] = item['time_period']
-                
-                yoy_data = analyzer.year_over_year(data, prev_items, metric)
-            
+                # 时间序列的键包含年份。按日历日期配对，避免去年收入始终匹配为零。
+                prior = {item['time_period'][:10]: item[metric] for item in prev_data['data']}
+                aligned = []
+                for item in data:
+                    date = datetime.date.fromisoformat(item['period'][:10])
+                    key = previous_year(date).isoformat()
+                    aligned.append({'period': item['period'], metric: prior.get(key, 0)})
+                yoy_data = analyzer.year_over_year(data, aligned, metric)
+
             anomaly_count = sum(1 for item in with_anomalies if item.get('is_anomaly', False))
             total_count = len(with_anomalies)
             
@@ -1944,7 +1948,7 @@ class TrendsView(APIView):
                 'seasonal_patterns': {},
                 'year_over_year': [],
                 'confidence': 'low',
-                'error': str(e),
+                'error': '趋势计算失败，请稍后再试',
                 'summary': {
                     'total_records': 0,
                     'anomaly_count': 0,
@@ -1953,18 +1957,6 @@ class TrendsView(APIView):
                 }
             })
     
-    def _parse_date(self, date_str):
-        """解析日期字符串为 datetime 对象"""
-        if not date_str:
-            return None
-        
-        try:
-            if 'T' in str(date_str):
-                return datetime.datetime.fromisoformat(str(date_str).replace('Z', '+00:00'))
-            return datetime.datetime.strptime(str(date_str), '%Y-%m-%d')
-        except (ValueError, TypeError):
-            return None
-
 
 class RouteRecommendationView(APIView):
     """

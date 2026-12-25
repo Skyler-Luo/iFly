@@ -7,6 +7,8 @@ from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import filters, permissions, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
+
+from accounts.permissions import is_app_admin
 from rest_framework.exceptions import ValidationError
 
 from core.services import SettingsService
@@ -47,7 +49,7 @@ class OrderViewSet(viewsets.ModelViewSet):
             'tickets__flight'
         )
         
-        if hasattr(user, 'role') and user.role == 'admin':
+        if is_app_admin(user):
             return queryset
         return queryset.filter(user=user)
 
@@ -148,7 +150,7 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
         # 使用select_related优化查询
         queryset = Ticket.objects.select_related('order__user', 'flight')
         
-        if hasattr(user, 'role') and user.role == 'admin':
+        if is_app_admin(user):
             return queryset
         return queryset.filter(order__user=user)
 
@@ -257,6 +259,13 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
         return Response(self.get_serializer(ticket).data)
 
     @staticmethod
+    def _flight_gate(flight):
+        # 同一航班沿用首张登机牌的登机口，未分配时如实提示。
+        return (flight.ticket_set.filter(checked_in=True, status__in=['valid', 'used'])
+                .exclude(gate__isnull=True).exclude(gate='').order_by('checked_in_at', 'pk')
+                .values_list('gate', flat=True).first() or '待公布')
+
+    @staticmethod
     def _checkin_window(ticket):
         if ticket.status != 'valid':
             raise ValidationError({'detail': '机票状态不允许值机', 'status': ticket.status})
@@ -287,8 +296,7 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
         checkin_open_time, checkin_close_time = self._checkin_window(ticket)
 
         # 计算登机口和登机时间
-        import random
-        gate = f"{random.choice(['A', 'B', 'C', 'D'])}{random.randint(1, 30)}"
+        gate = self._flight_gate(flight)
         boarding_time = flight.departure_time - timedelta(minutes=30)
         
         # 获取机场信息
@@ -327,7 +335,6 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
     @transaction.atomic
     def checkin(self, request, pk=None):
         """办理值机"""
-        import random
         import uuid
         
         from core.config.airport_data import get_airport_info
@@ -340,7 +347,9 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
         ticket.flight = flight
         self._checkin_window(ticket)
         new_seat = request.data.get('seat_number') or ticket.seat_number
-        new_seat = InventoryService.normalize_seat(flight, new_seat)
+        new_seat = InventoryService.normalize_seat(
+            flight, new_seat, ticket.cabin_class if new_seat != ticket.seat_number else None
+        )
         # 检查座位是否可用
         existing = Ticket.objects.filter(
             flight=flight,
@@ -350,14 +359,14 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
 
         if existing:
             return Response(
-                {'detail': f'座位 {new_seat} 已被占用'},
+                {'code': 'SEAT_TAKEN', 'detail': f'座位 {new_seat} 已被占用，请重新选座'},
                 status=status.HTTP_400_BAD_REQUEST
             )
         ticket.seat_number = new_seat
 
         # 生成登机牌编号和登机口
         boarding_pass_number = f"BP{uuid.uuid4().hex[:8].upper()}"
-        gate = f"{random.choice(['A', 'B', 'C', 'D'])}{random.randint(1, 30)}"
+        gate = self._flight_gate(flight)
         boarding_time = flight.departure_time - timedelta(minutes=30)
         
         # 标记为已值机并保存登机牌信息到数据库
@@ -391,7 +400,7 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
                 'arrival_airport': f"{flight.arrival_city}{arrival_airport_info['name']}",
                 'departure_time': flight.departure_time,
                 'arrival_time': flight.arrival_time,
-                'flight_date': flight.departure_time.strftime('%Y-%m-%d'),
+                'flight_date': timezone.localdate(flight.departure_time).isoformat(),
                 'seat_number': ticket.seat_number,
                 'cabin_class': cabin_class_display,
                 'gate': gate,
@@ -443,7 +452,7 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
                 'arrival_airport': f"{flight.arrival_city}{arrival_airport_info['name']}",
                 'departure_time': flight.departure_time,
                 'arrival_time': flight.arrival_time,
-                'flight_date': flight.departure_time.strftime('%Y-%m-%d'),
+                'flight_date': timezone.localdate(flight.departure_time).isoformat(),
                 'seat_number': ticket.seat_number,
                 'cabin_class': cabin_class_display,
                 'gate': ticket.gate,
@@ -464,7 +473,13 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
         ticket = self.get_object()
         
         try:
-            available_flights = ReschedulingService.get_available_flights(ticket)
+            candidates = InventoryService.with_cabin_sales(ReschedulingService.get_available_flights(ticket))
+            available_flights = []
+            for flight in candidates:
+                remaining = InventoryService.cabin_availability(flight)[ticket.cabin_class]
+                if remaining:
+                    flight.available_seats = remaining
+                    available_flights.append(flight)
             flights = FlightSerializer(available_flights, many=True).data
             for flight, data in zip(available_flights, flights):
                 data['duration'] = int((flight.arrival_time - flight.departure_time).total_seconds() / 60)
@@ -538,6 +553,9 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
         try:
             # 先验证机票是否可改签
             ReschedulingService.validate_target(ticket, target_flight)
+            remaining = InventoryService.cabin_availability(target_flight)[target_cabin_class or ticket.cabin_class]
+            if not remaining:
+                raise ValidationError({'code': 'RESCHEDULE_NO_SEATS', 'message': '目标舱位已售罄'})
             
             # 计算改签费用
             fee_info = ReschedulingService.calculate_reschedule_fee(
@@ -569,7 +587,7 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
                     'arrival_city': target_flight.arrival_city,
                     'departure_time': target_flight.departure_time,
                     'arrival_time': target_flight.arrival_time,
-                    'available_seats': target_flight.available_seats,
+                    'available_seats': remaining,
                 },
                 'original_cabin_class': ticket.cabin_class,
                 'original_cabin_class_display': cabin_class_display.get(ticket.cabin_class, ticket.cabin_class),

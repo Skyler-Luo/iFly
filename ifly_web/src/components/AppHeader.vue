@@ -200,9 +200,10 @@ export default {
           const response = await api.accounts.getProfile()
 
           // 响应拦截器已解包 data，response 即为用户数据
-          if (response) {
+          if (response && tokenManager.getToken() === token) {
             userName.value = response.username || userName.value
-            userRole.value = response.role || userRole.value
+            userRole.value = response.is_admin ? 'admin' : response.role || userRole.value
+            tokenManager.setUser(response)
             userAvatar.value = response.avatar_url || response.avatar || ''
           }
         } catch (error) {
@@ -270,6 +271,10 @@ export default {
       fetchUnreadMessages()
     }
 
+    const updateAvatar = ({ detail }) => {
+      if (detail.id === tokenManager.getUser()?.id) userAvatar.value = detail.avatar
+    }
+
     // 监听登出事件
     const handleUserLogout = () => {
       isLoggedIn.value = false
@@ -299,12 +304,16 @@ export default {
       fetchUserInfo()
       fetchUnreadMessages()
       // 监听登录/登出事件
+      window.addEventListener('ifly-messages-changed', fetchUnreadMessages)
+      window.addEventListener('ifly-avatar-changed', updateAvatar)
       window.addEventListener('user-login', handleUserLogin)
       window.addEventListener('user-logout', handleUserLogout)
     })
 
     // 组件卸载时移除事件监听
     onBeforeUnmount(() => {
+      window.removeEventListener('ifly-messages-changed', fetchUnreadMessages)
+      window.removeEventListener('ifly-avatar-changed', updateAvatar)
       window.removeEventListener('user-login', handleUserLogin)
       window.removeEventListener('user-logout', handleUserLogout)
     })

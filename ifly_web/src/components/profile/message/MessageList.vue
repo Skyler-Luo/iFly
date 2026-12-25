@@ -12,21 +12,19 @@
         <transition-group name="message-list" tag="div">
           <div v-for="message in messages" :key="message.id" :class="['message-item', { 'unread': !message.isRead }]">
             <div class="message-header">
-              <el-checkbox :label="message.id"></el-checkbox>
+              <el-checkbox :value="message.id" :aria-label="'选择消息 ' + message.title" />
               <div class="message-title">
                 <span class="title-text">{{ message.title }}</span>
                 <el-tag v-if="!message.isRead" size="small" type="danger" class="unread-tag">未读</el-tag>
               </div>
               <div class="message-actions">
                 <el-tooltip :content="message.isRead ? '标为未读' : '标为已读'" placement="top">
-                  <el-button size="small" circle type="primary" plain @click.stop="handleMarkRead(message)">
-                    <i :class="message.isRead ? 'el-icon-message' : 'el-icon-message-solid'"></i>
-                  </el-button>
+                  <el-button size="small" circle type="primary" plain @click.stop="handleMarkRead(message)"
+                    :aria-label="message.isRead ? '标为未读' : '标为已读'" :icon="message.isRead ? 'Message' : 'Check'" />
                 </el-tooltip>
                 <el-tooltip content="删除消息" placement="top">
-                  <el-button size="small" circle type="danger" plain @click.stop="handleDelete(message)">
-                    <i class="el-icon-delete"></i>
-                  </el-button>
+                  <el-button size="small" circle type="danger" plain @click.stop="handleDelete(message)"
+                    aria-label="删除消息" icon="Delete" />
                 </el-tooltip>
               </div>
             </div>
@@ -125,7 +123,8 @@ export default {
         'order': '订单更新',
         'flight': '航班变动',
         'payment': '支付通知',
-        'refund': '退款通知'
+        'refund': '退款通知',
+        'info': '信息', 'warning': '警告', 'alert': '警报'
       };
       return typeMap[type] || '系统通知';
     };
@@ -137,7 +136,7 @@ export default {
         'order': 'success',
         'flight': 'warning',
         'payment': 'primary',
-        'refund': ''
+        'refund': 'info', 'warning': 'warning', 'alert': 'danger'
       };
       return typeMap[type] || 'info';
     };
@@ -227,6 +226,8 @@ export default {
 
 .message-title {
   flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
   display: flex;
   align-items: center;
   margin-left: 10px;

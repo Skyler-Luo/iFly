@@ -51,7 +51,8 @@ const routes = [
   {
     path: '/orders/:orderId',
     name: 'orderDetail',
-    component: OrderDetail
+    component: OrderDetail,
+    meta: { requiresAuth: true }
   },
   {
     path: '/orders',

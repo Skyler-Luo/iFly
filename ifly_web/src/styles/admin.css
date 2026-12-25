@@ -1,0 +1,49 @@
+.admin-work {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  margin: 0 auto;
+  padding: 26px clamp(14px, 3vw, 40px) 42px;
+  color: #192f46;
+  --el-color-primary: #006db3;
+  --el-color-primary-light-3: #2788c4;
+  --el-color-danger: #b63231;
+  --el-color-success: #08755a;
+}
+.admin-work .heading, .admin-work .tools, .admin-work .summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 20px;
+}
+.admin-work .heading {
+  justify-content: space-between;
+  border-bottom: 1px solid #d5e1ee;
+  padding-bottom: 16px;
+}
+.admin-work h1 { margin: 0; font-size: 24px; color: #073e70; font-weight: 600; }
+.admin-work .summary { gap: 10px 22px; color: #435f77; line-height: 1.6; font-size: 14px; }
+.admin-work .summary strong { color: #143b60; font-size: 18px; }
+.admin-work .sub { display: block; color: #52697e; font-size: 13px; }
+.admin-work .tools > .el-input { width: 270px; max-width: 100%; }
+.admin-work .tools > .el-select { width: 150px; }
+.admin-work .tools > .el-date-editor { width: 175px; flex-grow: 0; }
+.admin-work .tools > .el-date-editor--daterange { width: 275px; max-width: 100%; }
+.admin-work .el-button.is-link { font-weight: 500; }
+.admin-work .el-dialog { max-width: calc(100vw - 28px); }
+.admin-work .editor { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 18px; }
+.admin-work .editor .el-input-number, .admin-work .editor .el-date-editor { width: 100%; }
+.admin-work .editor .wide { grid-column: 1 / -1; }
+.admin-work .editor .el-form-item { min-width: 0; }
+.admin-work .editor .el-form-item__label { font-weight: 500; }
+.admin-work .back { display: inline-flex; margin-bottom: 15px; font-size: 14px; color: #0067ac; }
+.admin-work .el-alert { margin-bottom: 16px; }
+@media (max-width: 620px) {
+  .admin-work { padding-top: 18px; }
+  .admin-work .editor { grid-template-columns: 1fr; }
+  .admin-work .tools > .el-input { width: 100%; }
+  .admin-work .tools > .el-select { flex: 1; min-width: 126px; }
+  .admin-work .el-dialog { margin-top: 5vh; }
+  .admin-work .el-radio-group { gap: 5px 0; }
+}

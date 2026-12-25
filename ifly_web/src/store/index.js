@@ -38,7 +38,7 @@ export default createStore({
     // 用户相关
     isLoggedIn: state => state.isAuthenticated,
     currentUser: state => state.user,
-    isAdmin: state => state.user && state.user.role === 'admin',
+    isAdmin: state => state.user && (state.user.is_admin || state.user.role === 'admin'),
     
     // 搜索相关
     hasSearchParams: state => state.searchParams.departureCity && state.searchParams.arrivalCity,

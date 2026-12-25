@@ -2,23 +2,24 @@
     <div class="passenger-form">
         <el-form :model="passengerData" :rules="passengerRules" label-width="100px" @submit.prevent ref="form">
             <el-row :gutter="20">
-                <el-col :span="12">
+                <el-col :span="12" :xs="24">
                     <el-form-item label="姓名" prop="name">
                         <el-input v-model="passengerData.name" placeholder="请输入乘客姓名"></el-input>
                     </el-form-item>
                 </el-col>
-                <el-col :span="12">
+                <el-col :span="12" :xs="24">
                     <el-form-item label="性别" prop="gender">
                         <el-radio-group v-model="passengerData.gender">
                             <el-radio value="male">男</el-radio>
                             <el-radio value="female">女</el-radio>
+                            <el-radio value="other">其他</el-radio>
                         </el-radio-group>
                     </el-form-item>
                 </el-col>
             </el-row>
 
             <el-row :gutter="20">
-                <el-col :span="12">
+                <el-col :span="12" :xs="24">
                     <el-form-item label="证件类型" prop="idType">
                         <el-select v-model="passengerData.idType" placeholder="请选择证件类型" style="width: 100%">
                             <el-option label="身份证" value="idcard"></el-option>
@@ -27,23 +28,21 @@
                         </el-select>
                     </el-form-item>
                 </el-col>
-                <el-col :span="12">
+                <el-col :span="12" :xs="24">
                     <el-form-item label="证件号码" prop="idNumber">
-                        <el-input v-model="passengerData.idNumber" placeholder="请输入证件号码"></el-input>
+                        <el-input v-model.trim="passengerData.idNumber" placeholder="请输入证件号码"></el-input>
                     </el-form-item>
                 </el-col>
             </el-row>
 
             <el-row :gutter="20">
-                <el-col :span="12">
+                <el-col :span="12" :xs="24">
                     <el-form-item label="出生日期" prop="birthDate">
                         <el-date-picker v-model="passengerData.birthDate" type="date" placeholder="选择出生日期"
-                            style="width: 100%" :picker-options="{
-                                disabledDate: time => time.getTime() > Date.now()
-                            }"></el-date-picker>
+                            style="width: 100%" value-format="YYYY-MM-DD" :disabled-date="time => time.getTime() > Date.now()"></el-date-picker>
                     </el-form-item>
                 </el-col>
-                <el-col :span="12">
+                <el-col :span="12" :xs="24">
                     <el-form-item label="手机号码" prop="phone">
                         <el-input v-model="passengerData.phone" placeholder="请输入联系电话"></el-input>
                     </el-form-item>
@@ -52,10 +51,10 @@
 
             <div class="form-actions">
                 <el-button type="primary" @click="savePassenger">
-                    保存乘客信息
+                    确认本位乘客
                 </el-button>
                 <el-button type="info" plain v-if="hasSavedPassengers" @click="useExisting">
-                    使用已保存的乘客
+                    选择常用乘客
                 </el-button>
             </div>
         </el-form>
@@ -103,11 +102,15 @@ export default {
                 ],
                 idNumber: [
                     { required: true, message: '请输入证件号码', trigger: 'blur' },
-                    { min: 5, max: 18, message: '长度在 5 到 18 个字符', trigger: 'blur' }
+                    { validator: (rule, value, done) => {
+                        const valid = this.passengerData.idType === 'idcard'
+                            ? /^[1-9][0-9]{16}[0-9Xx]$/.test(value)
+                            : /^[a-zA-Z0-9]{5,20}$/.test(value);
+                        done(valid ? undefined : new Error('请检查证件类型和证件号码'));
+                    }, trigger: 'blur' }
                 ],
                 birthDate: [
-                    { required: true, message: '请选择出生日期', trigger: 'change' },
-                    { type: 'date', message: '请选择正确的日期格式', trigger: 'change' }
+                    { required: true, message: '请选择出生日期', trigger: 'change' }
                 ],
                 phone: [
                     { required: true, message: '请输入手机号码', trigger: 'blur' },
@@ -138,6 +141,7 @@ export default {
         validate() {
             return new Promise((resolve) => {
                 this.$refs.form.validate(valid => {
+                    if (valid) this.$emit('save', { ...this.passengerData, isComplete: true }, this.index, false);
                     resolve(valid);
                 });
             });

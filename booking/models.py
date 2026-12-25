@@ -80,6 +80,7 @@ class Order(models.Model):
         null=True,
         verbose_name='联系人邮箱'
     )
+    remarks = models.TextField(max_length=500, blank=True, default='', verbose_name='订单备注')
     expires_at = models.DateTimeField(
         blank=True,
         null=True,

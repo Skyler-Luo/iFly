@@ -41,11 +41,11 @@ export default {
         };
     },
     methods: {
-        handlePassengerSave(passenger, index) {
+        handlePassengerSave(passenger, index, advance = true) {
             this.$emit('passenger-save', passenger, index);
 
             // 如果还有下一位乘客，则展开下一位
-            if (index < this.passengers.length - 1) {
+            if (advance && index < this.passengers.length - 1) {
                 this.activePassengers = [index + 1];
             }
         },
@@ -60,7 +60,9 @@ export default {
             });
 
             return Promise.all(validations).then(results => {
-                return results.every(result => result === true);
+                const invalid = results.findIndex(valid => !valid);
+                if (invalid !== -1) this.expandPassenger(this.$refs.passengerForms[invalid].index);
+                return invalid === -1 && results.length === this.passengers.length;
             });
         },
         expandPassenger(index) {

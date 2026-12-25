@@ -11,11 +11,13 @@
       <!-- 错误提示 -->
       <div v-if="loadError" class="error-tip">
         <el-icon><WarningFilled /></el-icon>
-        <span>座位加载失败，显示默认布局</span>
+        <span>座位图加载失败</span>
+        <el-button link type="primary" @click="loadSeatMap">重试</el-button>
       </div>
 
       <!-- 座位区域 -->
-      <div class="seat-grid">
+      <div v-else-if="!rows.length" class="error-tip">此舱位没有可选座位</div>
+      <div v-else class="seat-grid">
         <!-- 列标签 -->
         <div class="grid-row header">
           <span class="row-label"></span>
@@ -31,8 +33,10 @@
           <span class="row-label">{{ row }}</span>
           <template v-for="(col, idx) in columns" :key="row + col">
             <span v-if="isAislePosition(idx)" class="aisle"></span>
-            <button
+            <span v-if="!seatMap.has(row + col)" class="seat absent" aria-hidden="true"></span>
+            <button v-else
               class="seat"
+              :aria-label="getSeatTooltip(row, col)"
               :class="getSeatClass(row, col)"
               :disabled="isSeatOccupied(row, col)"
               @click="selectSeat(row, col)"
@@ -69,12 +73,8 @@ export default {
       loadError: false,
       rows: [],
       columns: ['A', 'B', 'C', 'D', 'E', 'F'],
-      occupiedSeats: [],
-      defaultConfig: {
-        economy: { start: 10, end: 30, cols: 6 },
-        business: { start: 4, end: 9, cols: 4 },
-        first: { start: 1, end: 3, cols: 4 }
-      }
+      seatMap: new Map(),
+      requestId: 0
     }
   },
   created() { this.loadSeatMap() },
@@ -84,49 +84,30 @@ export default {
   },
   methods: {
     async loadSeatMap() {
-      if (!this.flightId || this.flightId === 'undefined') {
-        this.setupDefaultSeats()
-        this.loading = false
-        return
-      }
+      const id = ++this.requestId
+      this.loading = true
+      this.loadError = false
+      this.rows = []
+      this.seatMap = new Map()
       try {
-        this.loading = true
-        this.loadError = false
-        const res = await api.flights.getAvailableSeats(this.flightId, { cabin_class: this.cabinClass })
-        if (res?.seat_map && Array.isArray(res.seat_map)) {
-          this.parseSeatMap(res)
-        } else {
-          this.setupDefaultSeats()
-        }
-        this.occupiedSeats = res?.occupied_seats || []
-      } catch (err) {
-        this.loadError = true
-        this.setupDefaultSeats()
-        this.occupiedSeats = []
+        const result = await api.flights.getAvailableSeats(this.flightId, { cabin_class: this.cabinClass })
+        if (this.requestId !== id) return
+        if (!Array.isArray(result.seat_map)) throw new Error('座位图格式错误')
+        this.rows = result.seat_map.map((_, i) => result.start_row + i)
+        this.columns = Array.from({ length: result.columns }, (_, i) => String.fromCharCode(65 + i))
+        this.seatMap = new Map(result.seat_map.flat().map(item => [item.seat, item.taken]))
+      } catch {
+        if (this.requestId === id) this.loadError = true
       } finally {
-        this.loading = false
+        if (this.requestId === id) this.loading = false
       }
-    },
-
-    parseSeatMap(res) {
-      const start = res.start_row || 1
-      const end = res.end_row || res.rows || 30
-      const colCount = res.columns || 6
-      this.rows = Array.from({ length: end - start + 1 }, (_, i) => start + i)
-      this.columns = Array.from({ length: colCount }, (_, i) => String.fromCharCode(65 + i))
-    },
-
-    setupDefaultSeats() {
-      const cfg = this.defaultConfig[this.cabinClass] || this.defaultConfig.economy
-      this.rows = Array.from({ length: cfg.end - cfg.start + 1 }, (_, i) => cfg.start + i)
-      this.columns = cfg.cols === 6 ? ['A', 'B', 'C', 'D', 'E', 'F'] : ['A', 'B', 'D', 'E']
     },
 
     isAislePosition(index) { return calculateAislePosition(index, this.columns.length) },
 
     isSeatOccupied(row, col) {
       const seat = `${row}${col}`
-      return seat !== this.currentSeat && this.occupiedSeats.includes(seat)
+      return !this.seatMap.has(seat) || (seat !== this.currentSeat && this.seatMap.get(seat))
     },
 
     getSeatClass(row, col) {
@@ -140,7 +121,10 @@ export default {
     getSeatTooltip(row, col) {
       const seat = `${row}${col}`
       if (this.isSeatOccupied(row, col)) return `${seat} 已售`
-      const pos = (col === 'A' || col === 'F') ? '靠窗' : (col === 'C' || col === 'D') ? '过道' : '中间'
+      const index = this.columns.indexOf(col)
+      const windowSeat = index === 0 || index === this.columns.length - 1
+      const aisleSeat = this.isAislePosition(index) || this.isAislePosition(index + 1)
+      const pos = windowSeat ? '靠窗' : aisleSeat ? '过道' : '中间'
       return `${seat} ${pos}`
     },
 
@@ -156,6 +140,7 @@ export default {
 </script>
 
 <style scoped>
+.seat.absent { visibility: hidden; pointer-events: none; }
 .seat-map {
   width: 100%;
   height: 100%;

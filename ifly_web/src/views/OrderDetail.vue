@@ -32,14 +32,16 @@
                     <span>订单状态</span>
                 </div>
                 <div class="status-timeline">
-                    <el-steps :active="getStatusStep()" finish-status="success" align-center>
+                    <el-alert v-if="['canceled', 'refunded'].includes(order.status)" :closable="false"
+                        :title="'订单' + orderStatusText" type="info" />
+                    <el-steps v-else :active="getStatusStep()" finish-status="success" align-center>
                         <el-step title="订单提交" :description="formatDateTime(order.createdAt)"></el-step>
                         <el-step title="支付完成"
                             :description="order.paidAt ? formatDateTime(order.paidAt) : '等待支付'"></el-step>
                         <el-step title="出票完成"
-                            :description="order.ticketedAt ? formatDateTime(order.ticketedAt) : '等待出票'"></el-step>
+                            :description="order.ticketedAt ? formatDateTime(order.ticketedAt) : (getStatusStep() >= 3 ? '已出票' : '等待出票')"></el-step>
                         <el-step title="行程完成"
-                            :description="order.completedAt ? formatDateTime(order.completedAt) : '等待出行'"></el-step>
+                            :description="order.completedAt ? formatDateTime(order.completedAt) : (order.status === 'completed' ? '已完成' : '等待出行')"></el-step>
                     </el-steps>
                 </div>
             </div>
@@ -256,10 +258,10 @@
                     </div>
 
                     <div v-else class="edit-remark">
-                        <el-input type="textarea" v-model="remarkContent" :rows="3" placeholder="请输入备注内容"></el-input>
+                        <el-input type="textarea" v-model="remarkContent" :rows="3" maxlength="500" show-word-limit :disabled="savingRemark" placeholder="请输入备注内容"></el-input>
                         <div class="remark-actions">
-                            <el-button size="small" @click="cancelEditRemark">取消</el-button>
-                            <el-button type="primary" size="small" @click="saveRemark">保存</el-button>
+                            <el-button size="small" :disabled="savingRemark" @click="cancelEditRemark">取消</el-button>
+                            <el-button type="primary" size="small" :loading="savingRemark" @click="saveRemark">保存</el-button>
                         </div>
                     </div>
                 </div>
@@ -288,6 +290,25 @@
             <p>抱歉，无法找到该订单信息或您没有权限查看。</p>
             <el-button type="primary" @click="goToOrderList">返回订单列表</el-button>
         </div>
+
+        <el-dialog v-model="ticketDetailVisible" title="机票详情" width="min(480px, 94vw)">
+            <el-descriptions v-if="detailTicket" :column="1" border>
+                <el-descriptions-item label="机票号">{{ detailTicket.ticketNumber }}</el-descriptions-item>
+                <el-descriptions-item label="乘客">{{ detailTicket.passenger.name }} · {{ detailTicket.passenger.idNumber }}</el-descriptions-item>
+                <el-descriptions-item label="航班">{{ detailTicket.flight.flightNumber }} · {{ detailTicket.flight.airlineName }}</el-descriptions-item>
+                <el-descriptions-item label="起飞">{{ detailTicket.flight.departureCity }} · {{ formatDateTime(detailTicket.flight.departureTime) }}</el-descriptions-item>
+                <el-descriptions-item label="到达">{{ detailTicket.flight.arrivalCity }} · {{ formatDateTime(detailTicket.flight.arrivalTime) }}</el-descriptions-item>
+                <el-descriptions-item label="舱位及座位">{{ getCabinLabel(detailTicket.cabinClass) }} · {{ detailTicket.seatNumber }}</el-descriptions-item>
+                <el-descriptions-item label="票价">¥{{ detailTicket.price.toFixed(2) }}</el-descriptions-item>
+                <el-descriptions-item label="机票状态">{{ ({valid: '有效', used: '已使用', refunded: '已退票', canceled: '已取消', rescheduled: '已改签'})[detailTicket.status] }}</el-descriptions-item>
+            </el-descriptions>
+            <template #footer>
+                <el-button @click="ticketDetailVisible = false">关闭</el-button>
+                <el-button v-if="detailTicket" type="primary" @click="$router.push({ name: 'flightStatus', query: {
+                    flightNo: detailTicket.flight.flightNumber, date: formatDate(detailTicket.flight.departureTime)
+                } })">查看航班动态</el-button>
+            </template>
+        </el-dialog>
 
         <!-- 退票对话框 -->
         <el-dialog title="申请退票" v-model="refundDialogVisible" width="500px">
@@ -428,6 +449,9 @@ export default {
             error: null,
             isEditingRemark: false,
             remarkContent: '',
+            savingRemark: false,
+            ticketDetailVisible: false,
+            detailTicket: null,
             refundDialogVisible: false,
             cancelOrderDialogVisible: false,
             selectedTicket: null,
@@ -483,7 +507,6 @@ export default {
 
             // 获取订单ID
             const orderId = this.$route.params.orderId;
-            console.log('获取订单详情，ID:', orderId);
 
             // 调用API获取订单详情
             api.orders.getDetail(orderId)
@@ -862,8 +885,8 @@ export default {
         getStatusStep() {
             if (!this.order) return 0;
 
-            if (this.order.completedAt) return 4;
-            if (this.order.ticketedAt) return 3;
+            if (this.order.status === 'completed' || this.order.completedAt) return 4;
+            if (this.order.ticketedAt || (this.order.status === 'paid' && this.order.tickets.length)) return 3;
             if (this.order.paidAt) return 2;
             return 1;
         },
@@ -941,7 +964,7 @@ export default {
                 .then(() => {
                     this.isRefunding = false;
                     this.refundDialogVisible = false;
-                    this.$message.success('退票申请已提交，退款将在1-7个工作日内退回原支付账户');
+                    this.$message.success('退票申请已提交，请在站内消息中查看退款信息');
                     // 重新加载订单详情
                     this.fetchOrderDetail();
                 })
@@ -984,16 +1007,24 @@ export default {
             this.isEditingRemark = false;
         },
 
-        saveRemark() {
-            // 备注功能暂不支持API，仅本地保存
-            this.order.remarks = this.remarkContent;
-            this.isEditingRemark = false;
-            this.$message.success('备注已保存');
+        async saveRemark() {
+            if (this.savingRemark) return;
+            this.savingRemark = true;
+            try {
+                const data = await api.orders.saveRemarks(this.order.id, this.remarkContent);
+                this.order.remarks = data.remarks;
+                this.isEditingRemark = false;
+                this.$message.success('备注已保存');
+            } catch {
+                // 接口报错时保留未保存的草稿。
+            } finally {
+                this.savingRemark = false;
+            }
         },
 
         showTicketDetail(ticket) {
-            // 实际应用中可能会打开一个详情弹窗或导航到票面详情页
-            this.$message.info(`查看机票: ${ticket.ticketNumber}`);
+            this.detailTicket = ticket;
+            this.ticketDetailVisible = true;
         },
 
         goToCheckIn(ticket) {
@@ -1008,7 +1039,8 @@ export default {
             // 导航到值机页面查看登机牌（已值机状态会直接显示登机牌）
             this.$router.push({
                 name: 'checkin',
-                params: { ticketId: ticket.id }
+                params: { ticketId: ticket.id },
+                query: { boarding: '1' }
             });
         },
 
@@ -1016,7 +1048,8 @@ export default {
             // 导航到支付页面
             this.$router.push({
                 name: 'payment',
-                params: { orderId: this.order.id }
+                params: { orderId: this.order.id },
+                query: { returnDate: this.$route.query.returnDate }
             });
         },
 
@@ -1025,6 +1058,10 @@ export default {
         },
 
         goToOrderList() {
+            if (/^\/admin\/(orders|users\/\d+\/orders|flights\/\d+\/passengers)$/.test(window.history.state?.back)) {
+                this.$router.back();
+                return;
+            }
             this.$router.push('/orders');
         },
 
@@ -1489,6 +1526,8 @@ export default {
 .remarks {
     padding: 10px 0;
 }
+
+.remarks p { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .no-remarks {
     color: #999;

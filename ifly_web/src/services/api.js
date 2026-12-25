@@ -44,6 +44,14 @@ const setupRequestInterceptor = client => {
   )
 }
 
+// DRF 的字段错误可以是数组、嵌套对象或字符串。
+function errorText(data) {
+  if (typeof data === 'string') return data
+  if (!data || typeof data !== 'object') return ''
+  const value = data.error || data.detail || data.message || Object.values(data)[0]
+  return errorText(value)
+}
+
 // 通用响应拦截器配置
 const setupResponseInterceptor = client => {
   return client.interceptors.response.use(
@@ -58,18 +66,23 @@ const setupResponseInterceptor = client => {
       if (response) {
         // 服务器响应了错误状态码
         const { status, data } = response
+        const detail = typeof data === 'object' ? errorText(data) : ''
 
         switch (status) {
+          case 400:
+            ElMessage.error(detail || '请检查填写的内容')
+            break
           case 401:
             // 未授权，清除token并跳转到登录页
             tokenManager.clearToken()
             ElMessage.error('登录已过期，请重新登录')
-            if (window.location.pathname !== '/login') {
-              window.location.href = '/#/login'
+            if (!window.location.hash.startsWith('#/login')) {
+              const redirect = encodeURIComponent(window.location.hash.slice(1) || '/')
+              window.location.hash = '#/login?redirect=' + redirect
             }
             break
           case 403:
-            ElMessage.error('权限不足，无法访问')
+            ElMessage.error(detail || '权限不足，无法访问')
             break
           case 404:
             ElMessage.error('请求的资源不存在')
@@ -100,7 +113,7 @@ const setupResponseInterceptor = client => {
         // 返回标准化的错误对象
         return Promise.reject({
           status,
-          message: data?.error || data?.detail || data?.message || message,
+          message: detail || message,
           data: data
         })
       } else if (request) {
@@ -154,6 +167,8 @@ const api = {
   flights: {
     // 获取航班列表（支持筛选）
     getList: params => apiClient.get('/flights/', { params }),
+    subscribe: id => apiClient.post('/flights/' + id + '/subscription/'),
+    unsubscribe: id => apiClient.delete('/flights/' + id + '/subscription/'),
     // 搜索航班
     search: params => apiClient.get('/flights/search/', { params }),
     // 获取航班详情
@@ -190,7 +205,7 @@ const api = {
 
   // 乘客相关
   passengers: {
-    getAll: () => apiClient.get('/accounts/passengers/'),
+    getAll: params => apiClient.get('/accounts/passengers/', { params: { ...params, mine: 1 } }),
     create: data => apiClient.post('/accounts/passengers/', data),
     getById: id => apiClient.get(`/accounts/passengers/${id}/`),
     update: (id, data) => apiClient.put(`/accounts/passengers/${id}/`, data),
@@ -211,6 +226,7 @@ const api = {
       }
       return apiClient.get(`/bookings/orders/${orderId}/`)
     },
+    saveRemarks: (id, remarks) => apiClient.patch('/bookings/orders/' + id + '/', { remarks }),
     cancel: orderId => apiClient.post(`/bookings/orders/${orderId}/cancel/`),
     pay: (orderId, paymentData) =>
       apiClient.post(`/bookings/orders/${orderId}/pay/`, paymentData),
@@ -278,7 +294,7 @@ const api = {
       getDetail: flightId => apiClient.get(`/admin/flights/${flightId}/`),
       create: data => apiClient.post('/admin/flights/', data),
       update: (flightId, data) =>
-        apiClient.put(`/admin/flights/${flightId}/`, data),
+        apiClient.patch(`/admin/flights/${flightId}/`, data),
       delete: flightId => apiClient.delete(`/admin/flights/${flightId}/`),
       updateStatus: (flightId, status) =>
         apiClient.patch(`/admin/flights/${flightId}/status/`, { status }),
@@ -299,8 +315,8 @@ const api = {
       delete: userId => apiClient.delete(`/admin/users/${userId}/`),
       updateStatus: (userId, status) =>
         apiClient.patch(`/admin/users/${userId}/status/`, { status }),
-      resetPassword: userId =>
-        apiClient.post(`/admin/users/${userId}/reset_password/`),
+      resetPassword: (userId, password) =>
+        apiClient.post(`/admin/users/${userId}/reset_password/`, { password }),
       getUserOrders: (userId, params) =>
         apiClient.get(`/admin/users/${userId}/orders/`, { params }),
       sendNotification: (userId, data) =>

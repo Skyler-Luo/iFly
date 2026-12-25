@@ -30,6 +30,16 @@
                     <span class="radio-dot"></span>
                     <span>往返</span>
                 </label>
+                <div class="trip-options">
+                    <el-select v-model="searchForm.passengerCount" aria-label="乘客人数" size="small">
+                        <el-option v-for="count in 9" :key="count" :label="count + ' 位乘客'" :value="count" />
+                    </el-select>
+                    <el-select v-model="searchForm.cabinClass" aria-label="舱位" size="small">
+                        <el-option label="经济舱" value="economy" />
+                        <el-option label="商务舱" value="business" />
+                        <el-option label="头等舱" value="first" />
+                    </el-select>
+                </div>
             </div>
 
             <!-- 主搜索行 -->
@@ -236,7 +246,7 @@
                         </div>
                     </div>
                     <div class="field-group date-group">
-                        <label class="field-label">日期 <span class="field-hint">（离港/到港日期月期）</span></label>
+                        <label class="field-label">日期 <span class="field-hint">（起飞日期）</span></label>
                         <div class="field-input">
                             <i class="field-icon">📅</i>
                             <el-date-picker 
@@ -324,6 +334,7 @@
 
 <script>
 import api from '@/services/api';
+import { shanghaiTime } from '@/utils/flightDisplay';
 
 export default {
     name: 'SearchForm',
@@ -334,7 +345,7 @@ export default {
                 tripType: 'oneway',
                 departureCity: '上海',
                 arrivalCity: '北京',
-                departureDate: new Date(),
+                departureDate: shanghaiTime(new Date()).slice(0, 10),
                 returnDate: '',
                 cabinClass: 'economy',
                 passengerCount: 1,
@@ -351,7 +362,7 @@ export default {
             statusForm: {
                 queryType: 'flightNo',
                 flightNumber: '',
-                flightDate: new Date().toISOString().split('T')[0],
+                flightDate: shanghaiTime(new Date()).slice(0, 10),
                 departureCity: '',
                 arrivalCity: ''
             },
@@ -359,6 +370,16 @@ export default {
         }
     },
     created() {
+        const query = this.$route?.query || {};
+        if (query.from && query.to) {
+            this.searchForm.departureCity = query.from;
+            this.searchForm.arrivalCity = query.to;
+            this.searchForm.departureDate = query.date || this.searchForm.departureDate;
+            this.searchForm.returnDate = query.returnDate || '';
+            this.searchForm.tripType = query.returnDate ? 'roundtrip' : 'oneway';
+            this.searchForm.passengerCount = Number(query.passengers) || 1;
+            this.searchForm.cabinClass = query.cabin || 'economy';
+        }
         this.setDefaultCities();
         this.fetchCities();
     },
@@ -398,12 +419,11 @@ export default {
             ];
         },
         disabledDate(time) {
-            return time.getTime() < Date.now() - 8.64e7;
+            return this.formatDate(time) < shanghaiTime(new Date()).slice(0, 10);
         },
         disabledReturnDate(time) {
             if (!this.searchForm.departureDate) return false;
-            const depDate = new Date(this.searchForm.departureDate);
-            return time.getTime() < depDate.getTime();
+            return this.formatDate(time) < this.formatDate(this.searchForm.departureDate);
         },
         searchFlights() {
             if (!this.searchForm.departureCity) {
@@ -423,13 +443,22 @@ export default {
                 return;
             }
             
+            if (this.searchForm.departureCity === this.searchForm.arrivalCity) {
+                this.$message.warning('出发城市和目的城市不能相同');
+                return;
+            }
             const formattedDepartureDate = this.formatDate(this.searchForm.departureDate);
+            const returnDate = this.searchForm.tripType === 'roundtrip' ? this.formatDate(this.searchForm.returnDate) : undefined;
+            if (returnDate && returnDate < formattedDepartureDate) {
+                this.$message.warning('返程日期不能早于出发日期');
+                return;
+            }
             
             this.$emit('search', {
                 departureCity: this.searchForm.departureCity,
                 arrivalCity: this.searchForm.arrivalCity,
                 departureDate: formattedDepartureDate,
-                returnDate: this.searchForm.returnDate ? this.formatDate(this.searchForm.returnDate) : null,
+                returnDate,
                 passengerCount: this.searchForm.passengerCount,
                 cabinClass: this.searchForm.cabinClass
             });
@@ -498,8 +527,12 @@ export default {
         },
         // 航班动态查询
         queryFlightStatus() {
+            if (!this.statusForm.flightDate) {
+                this.$message.warning('请选择起飞日期');
+                return;
+            }
             if (this.statusForm.queryType === 'flightNo') {
-                if (!this.statusForm.flightNumber) {
+                if (!this.statusForm.flightNumber.trim()) {
                     this.$message.error('请输入航班号');
                     return;
                 }
@@ -585,9 +618,17 @@ export default {
 }
 
 /* 行程类型 */
+.trip-options {
+    display: flex;
+    gap: 10px;
+    margin-left: auto;
+}
+.trip-options .el-select { width: 112px; }
 .trip-type-row {
     display: flex;
-    gap: 32px;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px 28px;
     margin-bottom: 20px;
 }
 
@@ -601,8 +642,13 @@ export default {
 }
 
 .trip-radio input {
-    display: none;
+    position: absolute;
+    opacity: 0;
+    width: 1px;
+    height: 1px;
 }
+.trip-radio input:focus-visible + .radio-dot { outline: 2px solid #0076c6; outline-offset: 3px; }
+@media (max-width: 560px) { .trip-options { margin-left: 0; } }
 
 .radio-dot {
     width: 16px;
