@@ -65,19 +65,20 @@ const routes = [
     path: '/payment/:orderId',
     name: 'payment',
     component: () =>
-      import(/* webpackChunkName: "payment" */ '../views/PaymentView.vue')
+      import(/* webpackChunkName: "payment" */ '../views/PaymentView.vue'),
+    meta: { requiresAuth: true }
   },
   {
     path: '/checkin',
     name: 'checkin-search',
-    component: () =>
-      import(/* webpackChunkName: "checkin" */ '../views/CheckinView.vue')
+    redirect: { name: 'home', query: { tab: 'checkin' } }
   },
   {
     path: '/checkin/:ticketId',
     name: 'checkin',
     component: () =>
-      import(/* webpackChunkName: "checkin" */ '../views/CheckinView.vue')
+      import(/* webpackChunkName: "checkin" */ '../views/CheckinView.vue'),
+    meta: { requiresAuth: true }
   },
   {
     path: '/reschedule/:ticketId',

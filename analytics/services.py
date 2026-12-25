@@ -6,13 +6,16 @@
 """
 import csv
 import io
+import math
+from collections import defaultdict
 from datetime import datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from statistics import mean, stdev
-from typing import Dict, List, Literal, Optional
+from typing import Dict, List, Literal, Optional, Set, Tuple
 
-from django.db.models import Avg, Case, Count, F, OuterRef, Subquery, Sum, Value, When
+from django.db.models import Avg, Case, Count, F, OuterRef, Subquery, Sum, Value, When, Window
 from django.db.models.functions import (
+    RowNumber,
     TruncDay,
     TruncMonth,
     TruncQuarter,
@@ -20,8 +23,13 @@ from django.db.models.functions import (
     TruncYear,
 )
 
+from django.utils import timezone
+
 from booking.models import Order, Ticket
+from booking.services import InventoryService
 from flight.models import Flight
+from flight.pricing import CABIN_MULTIPLIERS, cabin_fare
+from .reporting import sold_tickets
 
 
 def ticket_sales(start_date=None, end_date=None):
@@ -634,9 +642,6 @@ class TrendAnalyzer:
 
 
 
-import math
-from collections import defaultdict
-from typing import Dict, List, Optional, Set, Tuple
 
 
 class CollaborativeFilteringEngine:
@@ -686,38 +691,16 @@ class CollaborativeFilteringEngine:
             {user_id: {route_key: implicit_rating}}
             route_key 格式: "departure_city->arrival_city"
         """
-        # 查询已支付订单的航线数据
-        orders = Order.objects.filter(
-            status='paid'
-        ).select_related('user').prefetch_related(
-            'tickets__flight'
-        )
-
-        # 聚合用户-航线数据
-        user_route_data: Dict[int, Dict[str, Dict[str, float]]] = defaultdict(
-            lambda: defaultdict(lambda: {'count': 0, 'amount': 0.0})
-        )
-
-        for order in orders:
-            user_id = order.user_id
-            for ticket in order.tickets.all():
-                flight = ticket.flight
-                route_key = f"{flight.departure_city}->{flight.arrival_city}"
-                user_route_data[user_id][route_key]['count'] += 1
-                user_route_data[user_id][route_key]['amount'] += float(ticket.price)
-
-        # 计算隐式评分
-        user_route_matrix: Dict[int, Dict[str, float]] = {}
-        for user_id, routes in user_route_data.items():
-            user_route_matrix[user_id] = {}
-            for route_key, data in routes.items():
-                rating = self.calculate_implicit_rating(
-                    data['count'],
-                    data['amount']
-                )
-                user_route_matrix[user_id][route_key] = rating
-
-        return user_route_matrix
+        sales = sold_tickets().exclude(flight__status='canceled').values(
+            'order__user_id', 'flight__departure_city', 'flight__arrival_city'
+        ).annotate(count=Count('pk'), amount=Sum('price'))
+        matrix = {}
+        for row in sales:
+            key = f"{row['flight__departure_city']}->{row['flight__arrival_city']}"
+            matrix.setdefault(row['order__user_id'], {})[key] = self.calculate_implicit_rating(
+                row['count'], float(row['amount'])
+            )
+        return matrix
 
     def calculate_user_similarity(
         self,
@@ -793,7 +776,8 @@ class CollaborativeFilteringEngine:
     def generate_recommendations(
         self,
         user_id: int,
-        limit: int = 5
+        limit: int = 5,
+        valid_routes: Optional[Set[str]] = None,
     ) -> List[Dict]:
         """
 
@@ -864,7 +848,8 @@ class CollaborativeFilteringEngine:
                 # 所有评分相同时，统一设为 1.0
                 predictions = [(route, 1.0, conf) for route, score, conf in predictions]
 
-        valid_routes = self._get_valid_routes()
+        if valid_routes is None:
+            valid_routes = set(available_route_options())
 
         # 生成推荐结果
         recommendations: List[Dict] = []
@@ -887,68 +872,58 @@ class CollaborativeFilteringEngine:
 
         return recommendations
 
-    def _get_valid_routes(self) -> Set[str]:
-        """
-        获取有效航线集合（排除已取消航班）。
 
-        Returns:
-            有效航线的集合
-        """
-        valid_flights = Flight.objects.exclude(
-            status='canceled'
-        ).values_list('departure_city', 'arrival_city').distinct()
-
-        return {
-            f"{dep}->{arr}" for dep, arr in valid_flights
+def available_route_options():
+    """只为各航线最近的可售班次加载舱位库存，价格和日期与航班搜索共用规则。"""
+    flights = Flight.objects.filter(
+        status='scheduled', available_seats__gt=0, departure_time__gt=timezone.now()
+    ).annotate(
+        departure_rank=Window(
+            expression=RowNumber(), partition_by=[F('departure_city'), F('arrival_city')],
+            order_by=[F('departure_time').asc(), F('pk').asc()],
+        )
+    ).filter(departure_rank=1).order_by('departure_time', 'pk')
+    options = {}
+    for flight in InventoryService.with_cabin_sales(flights).iterator(chunk_size=500):
+        remaining = InventoryService.cabin_availability(flight)
+        cabin = next((key for key in CABIN_MULTIPLIERS if remaining[key] > 0), None)
+        if not cabin:
+            continue
+        route = f'{flight.departure_city}->{flight.arrival_city}'
+        options[route] = {
+            'route': route,
+            'departure_city': flight.departure_city,
+            'arrival_city': flight.arrival_city,
+            'flight_number': flight.flight_number,
+            'date': timezone.localdate(flight.departure_time).isoformat(),
+            'cabin_class': cabin,
+            'fare': str(cabin_fare(flight, cabin)),
         }
+    return options
 
 
 class PopularRouteService:
-    """
+    """在有票的航线中，按成交票数、最近起飞时间推荐。"""
 
-    用于冷启动场景，基于订票量统计热门航线。
-    """
-
-    def get_popular_routes(self, limit: int = 5) -> List[Dict]:
-        """
-        获取热门航线（基于订票量）。
-
-        Args:
-            limit: 返回数量
-
-        Returns:
-            热门航线列表，每项包含：
-            - route: 航线标识
-            - departure_city: 出发城市
-            - arrival_city: 到达城市
-            - booking_count: 订票数量
-            - reason: 推荐理由
-        """
-        # 统计已支付订单中各航线的订票量
-        route_stats = Ticket.objects.filter(
-            order__status='paid',
-            status='valid'
-        ).exclude(
-            flight__status='canceled'
-        ).values(
-            'flight__departure_city',
-            'flight__arrival_city'
-        ).annotate(
-            booking_count=Count('id')
-        ).order_by('-booking_count')[:limit]
-
-        recommendations: List[Dict] = []
-        for stat in route_stats:
-            departure_city = stat['flight__departure_city']
-            arrival_city = stat['flight__arrival_city']
-            route = f"{departure_city}->{arrival_city}"
-
-            recommendations.append({
-                'route': route,
-                'departure_city': departure_city,
-                'arrival_city': arrival_city,
-                'booking_count': stat['booking_count'],
-                'reason': '热门航线推荐'
-            })
-
-        return recommendations
+    def get_popular_routes(self, limit: int = 5, available=None) -> List[Dict]:
+        if available is None:
+            available = available_route_options()
+        if not available:
+            return []
+        sales = sold_tickets().exclude(flight__status='canceled').values(
+            'flight__departure_city', 'flight__arrival_city'
+        ).annotate(count=Count('pk'))
+        counts = {
+            f"{row['flight__departure_city']}->{row['flight__arrival_city']}": row['count']
+            for row in sales
+        }
+        routes = sorted(available, key=lambda route: counts.get(route, 0), reverse=True)
+        return [
+            {
+                **available[key],
+                'booking_count': counts.get(key, 0),
+                'predicted_score': None,
+                'reason': '热门航线推荐' if counts.get(key) else '近期可订航线',
+            }
+            for key in routes[:limit]
+        ]

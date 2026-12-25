@@ -64,6 +64,7 @@ class SimplePopularRouteSerializer(serializers.ModelSerializer):
         return rep
 
 class BusinessRulesSerializer(serializers.Serializer):
+    max_passengers_per_order = serializers.IntegerField(min_value=1, max_value=9, required=False)
     payment_timeout_minutes = serializers.IntegerField(min_value=1, max_value=120, required=False)
     refund_fee_rate = serializers.FloatField(min_value=0, max_value=1, required=False)
     reschedule_fee_rate = serializers.FloatField(min_value=0, max_value=1, required=False)

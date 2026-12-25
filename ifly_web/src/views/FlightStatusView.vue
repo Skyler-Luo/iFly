@@ -52,19 +52,31 @@
         <div class="identity">
           <strong>{{ flight.flight_number }}</strong>
           <span>{{ flight.airline_name }} {{ flight.aircraft_type }}</span>
+          <span v-if="flight.boarding_time && flight.status !== 'canceled'">登机 {{ time(flight.boarding_time) }}</span>
+          <span v-if="flight.gate && flight.status !== 'canceled'" class="gate">登机口 {{ flight.gate }}</span>
         </div>
         <div class="route">
           <div>
             <strong>{{ flight.departure_city }}</strong>
-            <time :datetime="flight.departure_time">{{ time(flight.departure_time) }}</time>
+            <small v-if="flight.departure_airport || flight.departure_airport_code || flight.departure_terminal">
+              {{ flight.departure_airport || flight.departure_airport_code }} {{ flight.departure_terminal }}
+            </small>
+            <time :datetime="flight.departure_time">计划 {{ time(flight.departure_time) }}</time>
+            <time v-if="flight.actual_departure_time" :datetime="flight.actual_departure_time"
+              class="observed">实际 {{ time(flight.actual_departure_time) }}</time>
           </div>
           <div class="journey"><span>{{ duration(flight) }}</span><span class="line"></span></div>
           <div>
             <strong>{{ flight.arrival_city }}</strong>
-            <time :datetime="flight.arrival_time">{{ time(flight.arrival_time) }}</time>
+            <small v-if="flight.arrival_airport || flight.arrival_airport_code || flight.arrival_terminal">
+              {{ flight.arrival_airport || flight.arrival_airport_code }} {{ flight.arrival_terminal }}
+            </small>
+            <time :datetime="flight.arrival_time">计划 {{ time(flight.arrival_time) }}</time>
+            <time v-if="flight.actual_arrival_time" :datetime="flight.actual_arrival_time"
+              class="observed">实际 {{ time(flight.actual_arrival_time) }}</time>
           </div>
         </div>
-        <el-tag :type="tags[flight.status]" effect="light">{{ statuses[flight.status] || '待确认' }}</el-tag>
+        <el-tag :type="tags[flight.status]" effect="light">{{ flight.actual_arrival_time ? '已到达' : statuses[flight.status] || '待确认' }}</el-tag>
         <div class="action">
           <el-button v-if="view === 'next'" type="primary" plain @click="quickSearch(flight)">查看动态</el-button>
           <el-button v-else-if="flight.subscribed || ['scheduled', 'full'].includes(flight.status)"
@@ -77,7 +89,7 @@
     </section>
     <el-pagination v-if="view !== 'next' && count > pageSize && !error" background :total="count"
       :page-size="pageSize" :current-page="page" :pager-count="5" layout="prev, pager, next" @current-change="load" />
-    <p class="note">页面展示计划起降时间和系统记录的航班状态。订阅后，航班时刻变更、取消或起飞时会收到
+    <p class="note">实际起降时间和登机口由运营人员更新。未记录实际时间时，仅显示计划时刻。订阅后，航班信息变更时会收到
       <router-link :to="{ name: 'notifications' }">站内消息</router-link>。
     </p>
   </main>
@@ -232,6 +244,8 @@ article + article { border-top: 1px solid #e0e9f0; }
 article strong { display: block; font-size: 17px; font-weight: 600; }
 .identity strong { font-size: 19px; color: #00468c; }
 .route { display: flex; align-items: center; gap: 12px; justify-content: space-between; font-variant-numeric: tabular-nums; }
+.gate, time { display: block; }
+article .gate, article time.observed { color: #006854; font-weight: 600; }
 .route > div:last-child, .action { text-align: right; }
 .journey { flex: 1; min-width: 70px; text-align: center; }
 .journey span { font-size: 12px; }

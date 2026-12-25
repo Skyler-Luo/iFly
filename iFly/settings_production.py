@@ -9,6 +9,7 @@ from .settings import *
 
 # 生产环境安全配置
 DEBUG = False
+DEMO_PAYMENTS_ENABLED = False
 SECRET_KEY = os.environ.get('SECRET_KEY')
 
 # 允许的主机列表

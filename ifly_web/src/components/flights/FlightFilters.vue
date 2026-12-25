@@ -37,7 +37,7 @@
         <div class="filter-group">
             <h4>其他选项</h4>
             <el-checkbox v-model="localFilters.directOnly" @change="applyFilters">只看直飞</el-checkbox>
-            <el-checkbox v-model="localFilters.hasDiscount" @change="applyFilters">只看特价</el-checkbox>
+            <el-checkbox v-model="localFilters.hasDiscount" @change="applyFilters">只看折扣票</el-checkbox>
         </div>
 
         <el-button type="info" plain @click="resetFilters" class="reset-btn">重置所有筛选</el-button>

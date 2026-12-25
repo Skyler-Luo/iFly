@@ -8,7 +8,9 @@
   >
     <el-menu-item index="0" class="logo-item">
       <router-link to="/" aria-label="返回首页">
-        <h1>iFly</h1>
+        <img v-if="site.logo_url && !logoError" :src="site.logo_url" :alt="site.site_name"
+          class="site-logo" referrerpolicy="no-referrer" @error="logoError = true" />
+        <h1 v-else :class="{ 'site-name': site.site_name.length > 5 }">{{ site.site_name }}</h1>
       </router-link>
     </el-menu-item>
     <el-menu-item index="1">
@@ -38,7 +40,10 @@
       <el-menu-item index="3-4">
         <router-link to="/admin/orders">订单管理</router-link>
       </el-menu-item>
-      <el-menu-item index="3-5">
+      <el-menu-item index="3-6"><router-link to="/admin/analytics/flights">航班分析</router-link></el-menu-item>
+      <el-menu-item index="3-7"><router-link to="/admin/analytics/revenue">收入管理</router-link></el-menu-item>
+      <el-menu-item index="3-8"><router-link to="/admin/logs">系统日志</router-link></el-menu-item>
+      <el-menu-item v-if="canManageSettings" index="3-5">
         <router-link to="/admin/settings">系统设置</router-link>
       </el-menu-item>
     </el-sub-menu>
@@ -129,6 +134,7 @@ import {
 } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import api from '@/services/api'
+import { site } from '@/services/site'
 import tokenManager from '@/utils/tokenManager'
 
 export default {
@@ -144,6 +150,9 @@ export default {
   },
   setup() {
     const router = useRouter()
+    const logoError = ref(false)
+    const canManageSettings = ref(false)
+    watch(() => site.logo_url, () => { logoError.value = false })
     const route = useRoute()
     const userName = ref('')
     const userAvatar = ref('')
@@ -193,6 +202,7 @@ export default {
         if (user) {
           userName.value = user.username || '用户'
           userRole.value = user.role || 'user'
+          canManageSettings.value = Boolean(user.can_manage_settings)
         }
 
         // 尝试从 API 获取最新信息
@@ -204,12 +214,12 @@ export default {
             userName.value = response.username || userName.value
             userRole.value = response.is_admin ? 'admin' : response.role || userRole.value
             tokenManager.setUser(response)
+            canManageSettings.value = Boolean(response.can_manage_settings)
             userAvatar.value = response.avatar_url || response.avatar || ''
           }
         } catch (error) {
           // 如果是401错误，说明token无效，需要退出登录
-          if (error.status === 401) {
-            tokenManager.clearToken()
+          if (error.status === 401 && !tokenManager.getToken()) {
             isLoggedIn.value = false
           }
           // 其他错误静默处理，使用本地存储的基本信息
@@ -229,29 +239,18 @@ export default {
 
     const handleCommand = async command => {
       if (command === 'logout') {
+        const currentToken = tokenManager.getToken()
         try {
-          const token = tokenManager.getToken()
-          if (token) {
-            try {
-              await api.accounts.logout()
-            } catch (apiError) {
-              // 忽略 API 错误，继续清除本地状态
-              console.warn('登出API调用失败:', apiError)
-            }
-          }
-          // 清除认证信息
-          tokenManager.clearToken()
-          ElMessage.success('已成功退出登录')
-          // 触发登出事件
-          window.dispatchEvent(new CustomEvent('user-logout'))
-          // 跳转到首页
-          router.push('/')
+          if (currentToken) await api.auth.logout()
+          ElMessage.success('已退出当前登录')
         } catch (error) {
-          console.error('登出过程出错:', error)
-          // 即使出错也清除本地状态
-          tokenManager.clearToken()
-          window.dispatchEvent(new CustomEvent('user-logout'))
-          router.push('/')
+          if (error.status !== 401) ElMessage.warning('已清除本地登录，服务器端退出未确认，可在账户安全中检查')
+        } finally {
+          if (currentToken === tokenManager.getToken() || !tokenManager.isAuthenticated()) {
+            tokenManager.clearToken()
+            window.dispatchEvent(new CustomEvent('user-logout'))
+            router.push('/')
+          }
         }
       } else if (command === 'profile') {
         router.push('/profile')
@@ -281,6 +280,7 @@ export default {
       userName.value = ''
       userAvatar.value = ''
       userRole.value = ''
+      canManageSettings.value = false
       unreadCount.value = 0
     }
 
@@ -319,6 +319,7 @@ export default {
     })
 
     return {
+      site, logoError, canManageSettings,
       userName,
       userAvatar,
       isLoggedIn,
@@ -453,6 +454,13 @@ export default {
 
 .el-menu-item:hover::before {
   opacity: 1;
+}
+
+.site-logo { max-width: min(180px, 30vw); max-height: 42px; object-fit: contain; }
+.logo-item h1.site-name {
+  font-family: inherit; font-weight: 600; font-size: 19px;
+  max-width: min(230px, 34vw); overflow: hidden; text-overflow: ellipsis;
+  letter-spacing: normal; animation: none; transform: none;
 }
 
 .logo-item h1 {

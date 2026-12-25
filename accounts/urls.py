@@ -19,6 +19,9 @@ urlpatterns = [
     path('profile/update/', views.UserProfileUpdateView.as_view(), name='profile-update'),
     path('profile/change-password/', views.ChangePasswordView.as_view(), name='change-password'),
     
+    path('profile/sessions/', views.LoginSessionsView.as_view(), name='login-sessions'),
+    path('profile/sessions/<int:pk>/', views.LoginSessionsView.as_view(), name='login-session'),
+
     # 视图集路由
     path('', include(router.urls)),
 ] 

@@ -83,8 +83,8 @@ def create_payment_notification(user, order, payment_status):
     创建支付相关的通知
     """
     if payment_status == 'success':
-        title = '支付成功通知'
-        message = f'您的订单 {order.order_number} 支付成功，金额: ¥{order.total_price}。'
+        title = '演示支付完成'
+        message = f'您的订单 {order.order_number} 演示支付金额 ¥{order.total_price}，未实际扣款。'
         return create_notification(user, title, message, 'payment')
     
     return None
@@ -99,9 +99,9 @@ def create_refund_notification(user, order, refund_status, refund_amount=None):
         return create_notification(user, title, message, 'refund')
     
     elif refund_status == 'completed':
-        title = '退款完成通知'
+        title = '演示退款完成'
         amount_text = f'¥{refund_amount}' if refund_amount is not None else ''
-        message = f'您的订单 {order.order_number} 退款{amount_text}已完成，将在1-7个工作日内返回原支付账户。'
+        message = f'您的订单 {order.order_number} 演示退款金额 {amount_text}，未发生实际资金转移。'
         return create_notification(user, title, message, 'refund')
     
     return None
@@ -143,17 +143,11 @@ def create_reschedule_notification(user, original_ticket, new_ticket, reschedule
         f'新座位: {new_ticket.seat_number or "值机时选座"}。'
     )
     
-    # 添加差价信息
-    price_diff = reschedule_log.price_difference
-    if price_diff > 0:
-        message += f' 已补差价: ¥{price_diff}。'
-    elif price_diff < 0:
-        message += f' 退还差价: ¥{abs(price_diff)}。'
-    
-    # 添加手续费信息
-    if reschedule_log.reschedule_fee > 0:
-        message += f' 改签手续费: ¥{reschedule_log.reschedule_fee}。'
-    
+    net_amount = reschedule_log.price_difference + reschedule_log.reschedule_fee
+    if net_amount:
+        direction = '补款' if net_amount > 0 else '退款'
+        message += f'含手续费后演示{direction} ¥{abs(net_amount)}，未发生实际资金转移。'
+
     return create_notification(user, title, message, 'order')
 
 

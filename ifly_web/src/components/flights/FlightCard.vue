@@ -27,7 +27,7 @@
             <div class="time-info">
                 <div class="departure">
                     <div class="time">{{ formatTime(flight.departureTime) }}</div>
-                    <div class="airport">{{ flight.departureAirport }}</div>
+                    <div class="airport">{{ flight.departureAirport || flight.departureCity }}</div>
                 </div>
 
                 <div class="flight-path">
@@ -35,12 +35,14 @@
                     <div class="path-line">
                         <div class="airplane-icon"></div>
                     </div>
-                    <div class="flight-type">{{ flight.aircraftType }}</div>
+                    <div class="flight-type">{{ flight.aircraftType }}
+                        <span v-if="flight.directFlight != null"> · {{ flight.directFlight ? '直飞' : '经停' }}</span>
+                    </div>
                 </div>
 
                 <div class="arrival">
                     <div class="time">{{ formatTime(flight.arrivalTime) }}</div>
-                    <div class="airport">{{ flight.arrivalAirport }}</div>
+                    <div class="airport">{{ flight.arrivalAirport || flight.arrivalCity }}</div>
                 </div>
             </div>
 
@@ -124,6 +126,7 @@
 </template>
 
 <script>
+import { shanghaiTime } from '@/utils/flightDisplay'
 export default {
     name: 'FlightCard',
     props: {
@@ -153,8 +156,7 @@ export default {
             return Number(amount).toFixed(2);
         },
         formatTime(timestamp) {
-            const date = new Date(timestamp);
-            return date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+            return shanghaiTime(timestamp).slice(11);
         },
         formatDuration(minutes) {
             const hours = Math.floor(minutes / 60);

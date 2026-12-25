@@ -22,11 +22,18 @@ def notify_subscribers(flight_ids):
         flight = subscription.flight
         departure = timezone.localtime(flight.departure_time).strftime('%Y-%m-%d %H:%M')
         arrival = timezone.localtime(flight.arrival_time).strftime('%Y-%m-%d %H:%M')
+        details = []
+        if flight.gate:
+            details.append('登机口 ' + flight.gate)
+        for label, stamp in [('实际起飞', flight.actual_departure_time), ('实际到达', flight.actual_arrival_time)]:
+            if stamp:
+                details.append(label + timezone.localtime(stamp).strftime(' %Y-%m-%d %H:%M'))
         notices.append(Notification(
             user_id=subscription.user_id, notif_type='flight',
             title=f'{flight.flight_number} 航班动态更新',
             message=(f'{flight.departure_city}至{flight.arrival_city}的航班 {flight.flight_number} '
-                     f'当前状态为{flight.get_status_display()}。计划起飞 {departure}，计划到达 {arrival}（北京时间）。'),
+                     f'当前状态为{flight.get_status_display()}。计划起飞 {departure}，计划到达 {arrival}（北京时间）。'
+                     + '，'.join(details)),
         ))
     if notices:
         Notification.objects.bulk_create(notices, batch_size=500)

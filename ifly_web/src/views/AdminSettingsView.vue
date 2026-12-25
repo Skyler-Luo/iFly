@@ -56,7 +56,7 @@
           </el-form-item>
 
           <el-form-item>
-            <el-button type="primary" @click="saveSiteSettings" :loading="saving">
+            <el-button type="primary" @click="saveSiteSettings" :disabled="!originalSiteSettings" :loading="saving">
               保存设置
             </el-button>
             <el-button @click="resetSiteSettings">重置</el-button>
@@ -73,10 +73,15 @@
           label-width="140px"
           v-loading="loading"
         >
+          <el-form-item label="每单乘客上限" prop="max_passengers_per_order">
+            <el-input-number v-model="businessRules.max_passengers_per_order" :min="1" :max="9" :precision="0" />
+            <span class="unit-label">人</span>
+          </el-form-item>
+
           <el-form-item label="支付超时时间" prop="payment_timeout_minutes">
             <el-input-number
               v-model="businessRules.payment_timeout_minutes"
-              :min="5"
+              :min="1"
               :max="120"
               :step="5"
             />
@@ -120,7 +125,7 @@
           </el-form-item>
 
           <el-form-item>
-            <el-button type="primary" @click="saveBusinessRules" :loading="saving">
+            <el-button type="primary" @click="saveBusinessRules" :disabled="!originalBusinessRules" :loading="saving">
               保存设置
             </el-button>
             <el-button @click="resetBusinessRules">重置</el-button>
@@ -162,6 +167,7 @@
 </template>
 
 <script>
+import { refreshSite } from '@/services/site'
 import api from '@/services/api'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
@@ -219,6 +225,7 @@ export default {
 
       // 业务规则
       businessRules: {
+        max_passengers_per_order: 9,
         payment_timeout_minutes: 30,
         refund_fee_rate: 0.05,
         reschedule_fee_rate: 0.05,
@@ -228,6 +235,9 @@ export default {
 
       // 业务规则验证
       businessRulesValidation: {
+        max_passengers_per_order: [
+          { required: true, message: '请输入每单乘客上限', trigger: 'blur' }
+        ],
         payment_timeout_minutes: [
           { required: true, message: '请输入支付超时时间', trigger: 'blur' }
         ],
@@ -308,6 +318,7 @@ export default {
       this.saving = true
       try {
         await api.admin.settings.updateSiteSettings(this.siteSettings)
+        await refreshSite().catch(() => ElMessage.warning('配置已保存，稍后刷新页面即可查看'))
         ElMessage.success('站点设置已保存')
         this.originalSiteSettings = JSON.parse(JSON.stringify(this.siteSettings))
       } catch (error) {
@@ -345,6 +356,7 @@ export default {
       this.saving = true
       try {
         await api.admin.settings.updateBusinessRules(this.businessRules)
+        await refreshSite().catch(() => ElMessage.warning('配置已保存，稍后刷新页面即可查看'))
         ElMessage.success('业务规则已保存')
         this.originalBusinessRules = JSON.parse(JSON.stringify(this.businessRules))
       } catch (error) {

@@ -4,7 +4,7 @@ import tokenManager from '@/utils/tokenManager'
 
 // 从环境变量获取API配置
 const API_BASE_URL =
-  process.env.VUE_APP_API_BASE_URL || 'http://127.0.0.1:8000/api'
+  process.env.VUE_APP_API_BASE_URL || '/api'
 const API_TIMEOUT = parseInt(process.env.VUE_APP_API_TIMEOUT) || 10000
 
 // API基础配置
@@ -31,10 +31,10 @@ const setupRequestInterceptor = client => {
   return client.interceptors.request.use(
     config => {
       const token = tokenManager.getToken()
-      if (token) {
+      if (token && !['/accounts/login/', '/accounts/register/', '/core/site/'].includes(config.url)) {
         config.headers['Authorization'] = `Token ${token}`
-        // 刷新token过期时间
-        tokenManager.refreshToken()
+        // 新会话的截止时间由服务端确定，只为旧版共享令牌续期。
+        if (!token.startsWith('ifly_')) tokenManager.refreshToken()
       }
       return config
     },
@@ -73,8 +73,10 @@ const setupResponseInterceptor = client => {
             ElMessage.error(detail || '请检查填写的内容')
             break
           case 401:
-            // 未授权，清除token并跳转到登录页
+            // 旧请求迟到的 401 不应清除之后登录的账号。
+            if (error.config?.headers?.Authorization !== 'Token ' + tokenManager.getToken()) break
             tokenManager.clearToken()
+            window.dispatchEvent(new CustomEvent('user-logout'))
             ElMessage.error('登录已过期，请重新登录')
             if (!window.location.hash.startsWith('#/login')) {
               const redirect = encodeURIComponent(window.location.hash.slice(1) || '/')
@@ -85,7 +87,7 @@ const setupResponseInterceptor = client => {
             ElMessage.error(detail || '权限不足，无法访问')
             break
           case 404:
-            ElMessage.error('请求的资源不存在')
+            ElMessage.error(detail || '请求的资源不存在')
             break
           case 422: {
             // 表单验证错误
@@ -150,6 +152,9 @@ const api = {
     login: credentials => apiClient.post('/accounts/login/', credentials),
     register: userData => apiClient.post('/accounts/register/', userData),
     logout: () => apiClient.post('/accounts/logout/'),
+    sessions: () => apiClient.get('/accounts/profile/sessions/'),
+    revokeSession: id => apiClient.delete('/accounts/profile/sessions/' + id + '/'),
+    revokeOthers: () => apiClient.delete('/accounts/profile/sessions/'),
     getProfile: () => apiClient.get('/accounts/profile/'),
     updateProfile: data => apiClient.put('/accounts/profile/update/', data),
     uploadAvatar: formData =>
@@ -227,7 +232,7 @@ const api = {
       return apiClient.get(`/bookings/orders/${orderId}/`)
     },
     saveRemarks: (id, remarks) => apiClient.patch('/bookings/orders/' + id + '/', { remarks }),
-    cancel: orderId => apiClient.post(`/bookings/orders/${orderId}/cancel/`),
+    cancel: (orderId, data) => apiClient.post(`/bookings/orders/${orderId}/cancel/`, data),
     pay: (orderId, paymentData) =>
       apiClient.post(`/bookings/orders/${orderId}/pay/`, paymentData),
     updateStatus: (orderId, data) =>
@@ -238,7 +243,7 @@ const api = {
   tickets: {
     getAll: params => apiClient.get('/bookings/tickets/', { params }),
     getById: id => apiClient.get(`/bookings/tickets/${id}/`),
-    refund: id => apiClient.post(`/bookings/tickets/${id}/refund/`),
+    refund: (id, data) => apiClient.post(`/bookings/tickets/${id}/refund/`, data),
     // 值机搜索（通过票号和证件号）
     searchForCheckin: data =>
       apiClient.post('/bookings/tickets/search-for-checkin/', data),
@@ -273,6 +278,7 @@ const api = {
 
   // 核心数据相关
   core: {
+    getSite: () => apiClient.get('/core/site/'),
     getCities: () => apiClient.get('/core/cities/')
   },
 
@@ -291,6 +297,13 @@ const api = {
     // 航班管理
     flights: {
       getList: params => apiClient.get('/admin/flights/', { params }),
+      exportSchedule: params => apiClient.get('/admin/flights/export_csv/', { params, responseType: 'blob' }),
+      importSchedule: (file, preview) => {
+        const form = new FormData()
+        form.append('file', file)
+        form.append('preview', String(preview))
+        return uploadClient.post('/admin/flights/import_csv/', form)
+      },
       getDetail: flightId => apiClient.get(`/admin/flights/${flightId}/`),
       create: data => apiClient.post('/admin/flights/', data),
       update: (flightId, data) =>

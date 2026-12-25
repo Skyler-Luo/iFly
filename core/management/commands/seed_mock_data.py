@@ -1,4 +1,5 @@
 from django.core.management.base import BaseCommand
+from core.demo import require_demo_database
 from django.utils import timezone
 from django.contrib.auth import get_user_model
 from django.db import transaction
@@ -17,6 +18,7 @@ class Command(BaseCommand):
     help = '将前端模拟数据添加到后端数据库'
 
     def handle(self, *args, **kwargs):
+        require_demo_database()
         self.stdout.write('开始添加模拟数据...')
         
         try:

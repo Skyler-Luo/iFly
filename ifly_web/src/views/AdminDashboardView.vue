@@ -26,97 +26,56 @@
     </div>
 
     <div v-if="!loading && !error">
+      <p class="period-note">
+        {{ period.start }} 至 {{ period.end }}，对比 {{ period.previous_start }} 至 {{ period.previous_end }}。
+        航班按计划起飞日统计，订单与有效机票票面收入按下单日统计。无对照基数时不计算增长率。
+      </p>
       <div class="dashboard-stats">
-        <div class="stat-card stat-flights">
-          <div class="stat-icon">
-            <el-icon><Promotion /></el-icon>
-          </div>
+        <div v-for="metric in metrics" :key="metric.key" class="stat-card" :class="'stat-' + metric.key">
+          <div class="stat-icon"><el-icon><component :is="metric.icon" /></el-icon></div>
           <div class="stat-content">
-            <div class="stat-label">航班总数</div>
-            <div class="stat-value">{{ stats.flights }}</div>
-            <div class="stat-trend" :class="{ 'up': stats.flightsGrowth > 0, 'down': stats.flightsGrowth < 0 }">
-              <el-icon v-if="stats.flightsGrowth >= 0"><Top /></el-icon>
-              <el-icon v-else><Bottom /></el-icon>
-              {{ Math.abs(stats.flightsGrowth) }}%
-            </div>
-          </div>
-        </div>
-
-        <div class="stat-card stat-users">
-          <div class="stat-icon">
-            <el-icon><User /></el-icon>
-          </div>
-          <div class="stat-content">
-            <div class="stat-label">注册用户</div>
-            <div class="stat-value">{{ stats.users }}</div>
-            <div class="stat-trend" :class="{ 'up': stats.usersGrowth > 0, 'down': stats.usersGrowth < 0 }">
-              <el-icon v-if="stats.usersGrowth >= 0"><Top /></el-icon>
-              <el-icon v-else><Bottom /></el-icon>
-              {{ Math.abs(stats.usersGrowth) }}%
-            </div>
-          </div>
-        </div>
-
-        <div class="stat-card stat-orders">
-          <div class="stat-icon">
-            <el-icon><Tickets /></el-icon>
-          </div>
-          <div class="stat-content">
-            <div class="stat-label">订单总数</div>
-            <div class="stat-value">{{ stats.orders }}</div>
-            <div class="stat-trend" :class="{ 'up': stats.ordersGrowth > 0, 'down': stats.ordersGrowth < 0 }">
-              <el-icon v-if="stats.ordersGrowth >= 0"><Top /></el-icon>
-              <el-icon v-else><Bottom /></el-icon>
-              {{ Math.abs(stats.ordersGrowth) }}%
-            </div>
-          </div>
-        </div>
-
-        <div class="stat-card stat-revenue">
-          <div class="stat-icon">
-            <el-icon><Coin /></el-icon>
-          </div>
-          <div class="stat-content">
-            <div class="stat-label">总收入</div>
-            <div class="stat-value">¥{{ stats.revenue.toLocaleString() }}</div>
-            <div class="stat-trend" :class="{ 'up': stats.revenueGrowth > 0, 'down': stats.revenueGrowth < 0 }">
-              <el-icon v-if="stats.revenueGrowth >= 0"><Top /></el-icon>
-              <el-icon v-else><Bottom /></el-icon>
-              {{ Math.abs(stats.revenueGrowth) }}%
+            <div class="stat-label">{{ metric.label }}</div>
+            <div class="stat-value">{{ metric.value }}</div>
+            <div class="stat-trend" :class="{ up: metric.change > 0, down: metric.change < 0 }">
+              {{ fmtPercent(metric.change, true) }}
             </div>
           </div>
         </div>
       </div>
+      <section class="activity">
+        <h2>实时业务 <small>{{ live?.timestamp }}</small></h2>
+        <div v-if="live" class="activity-values">
+          <span>近 5 分钟活跃账号 <b>{{ live.online_users }}</b></span>
+          <span>本分钟搜索 <b>{{ live.searches_per_minute }}</b></span>
+          <span>近 10 分钟下单 <b>{{ live.recent_order_count }}</b></span>
+          <span>近 10 分钟订单支付率 <b>{{ fmtPercent(live.conversion_rate) }}</b></span>
+          <span>待付款订单 <b>{{ live.pending_payments }}</b></span>
+        </div>
+        <p v-else class="period-note">实时数据暂不可用</p>
+        <p class="period-note">活跃账号按搜索、访问预订页及成功写入操作去重。每分钟刷新，待付款数不含超时订单。</p>
+        <p class="period-note">所选时段共有 {{ conversion.viewed }} 个登录账号访问预订页，其中 {{ conversion.booked }} 个随后创建了已付款订单，转化率 {{ fmtPercent(conversion.rate) }}。</p>
+      </section>
 
       <div class="dashboard-content">
         <div class="quick-actions">
           <h2>快捷操作</h2>
           <div class="action-buttons">
-            <router-link to="/admin/flights" class="btn btn-primary">
-              <i class="fas fa-plane-departure"></i> 航班管理
-            </router-link>
-            <router-link to="/admin/users" class="btn btn-primary">
-              <i class="fas fa-user-cog"></i> 用户管理
-            </router-link>
-            <router-link to="/admin/orders" class="btn btn-primary">
-              <i class="fas fa-list"></i> 订单管理
-            </router-link>
-            <router-link to="/admin/settings" class="btn btn-primary">
-              <i class="fas fa-cogs"></i> 系统设置
-            </router-link>
-            <router-link to="/admin/visualization" class="btn btn-primary">
-              <i class="fas fa-chart-bar"></i> 数据可视化
-            </router-link>
-            <router-link to="/admin/business-intelligence" class="btn btn-primary">
-              <i class="fas fa-brain"></i> 商务智能
-            </router-link>
+            <router-link to="/admin/flights" class="btn btn-primary">航班管理</router-link>
+            <router-link to="/admin/users" class="btn btn-primary">用户管理</router-link>
+            <router-link to="/admin/orders" class="btn btn-primary">订单管理</router-link>
+            <router-link to="/admin/analytics/revenue" class="btn btn-primary">收入管理</router-link>
+            <router-link to="/admin/analytics/flights" class="btn btn-primary">航班分析</router-link>
+            <router-link to="/admin/visualization" class="btn btn-primary">数据可视化</router-link>
+            <router-link to="/admin/business-intelligence" class="btn btn-primary">商务智能</router-link>
+            <router-link to="/admin/logs" class="btn btn-primary">系统日志</router-link>
+            <router-link v-if="canManageSettings" to="/admin/settings" class="btn btn-primary">系统设置</router-link>
           </div>
         </div>
 
         <div class="charts-container">
           <div class="chart-row">
             <div class="chart-card large">
-              <h3>收入与订单趋势</h3>
+              <h3>票面收入与订单趋势</h3>
               <div class="chart-wrapper">
                 <v-chart :option="revenueChartOption" autoresize />
               </div>
@@ -125,16 +84,18 @@
 
           <div class="chart-row">
             <div class="chart-card">
-              <h3>热门目的地</h3>
+              <h3>热门目的地（非取消航班数）</h3>
               <div class="chart-wrapper">
-                <v-chart :option="destinationChartOption" autoresize />
+                <v-chart v-if="popularDestinations.length" :option="destinationChartOption" autoresize />
+                <el-empty v-else description="该时段暂无记录" :image-size="72" />
               </div>
             </div>
 
             <div class="chart-card">
-              <h3>航班座位利用率</h3>
+              <h3>航班占座率（含待支付预留）</h3>
               <div class="chart-wrapper">
-                <v-chart :option="seatUtilizationOption" autoresize />
+                <v-chart v-if="seatUtilization.length" :option="seatUtilizationOption" autoresize />
+                <el-empty v-else description="该时段暂无记录" :image-size="72" />
               </div>
             </div>
           </div>
@@ -150,7 +111,8 @@
             <div class="chart-card">
               <h3>订单完成情况</h3>
               <div class="chart-wrapper">
-                <v-chart :option="orderStatusOption" autoresize />
+                <v-chart v-if="orderStatusData.length" :option="orderStatusOption" autoresize />
+                <el-empty v-else description="该时段暂无记录" :image-size="72" />
               </div>
             </div>
           </div>
@@ -161,25 +123,18 @@
 </template>
 
 <script>
-// 直接导入Vue-ECharts组件
 import VChart from '@/components/charts'
-import { Refresh, Promotion, User, Tickets, Coin, Top, Bottom } from '@element-plus/icons-vue'
-import api from '../services/api'
+import { Refresh } from '@element-plus/icons-vue'
+import api from '@/services/api'
+import { yuan } from '@/utils/flightDisplay'
 
 export default {
   name: 'AdminDashboardView',
-  components: {
-    VChart,
-    Promotion,
-    User,
-    Tickets,
-    Coin,
-    Top,
-    Bottom
-  },
+  components: { VChart },
   data() {
     return {
-      Refresh,
+      Refresh, period: {}, conversion: {}, live: null, request: 0, liveRequest: 0,
+      canManageSettings: false, refreshInterval: null,
       timePeriod: 'week',
       loading: true,
       error: null,
@@ -201,6 +156,15 @@ export default {
     }
   },
   computed: {
+    metrics() {
+      return [
+        ['flights', '计划航班数', 'Promotion'], ['users', '新增账号', 'User'],
+        ['orders', '新增订单', 'Tickets'], ['revenue', '票面收入', 'Coin']
+      ].map(([key, label, icon]) => ({
+        key, label, icon, value: key === 'revenue' ? yuan(this.stats[key]) : this.stats[key],
+        change: this.stats[key + 'Growth']
+      }))
+    },
     revenueChartOption() {
       return {
         tooltip: {
@@ -419,154 +383,65 @@ export default {
     }
   },
   methods: {
-    // 添加辅助方法，确保能够处理各种API响应结构
-    extractResponseData(response) {
-      // 检查是否是axios响应
-      if (response && response.data !== undefined) {
-        console.log('从axios响应中提取数据')
-        return response.data;
-      }
-
-      // 如果已经是纯数据对象，直接返回
-      if (response && typeof response === 'object') {
-        console.log('使用已提取的数据')
-        return response;
-      }
-
-      console.warn('无法识别的响应格式', response)
-      return {};
+    fmtPercent(value, signed = false) {
+      return value == null ? '—' : (signed && value > 0 ? '+' : '') + value + '%'
     },
     async refreshData() {
+      const request = ++this.request
       this.loading = true
       this.error = null
-
+      this.refreshActivity()
       try {
-        console.log(`刷新数据，时间段：${this.timePeriod}`)
-        // 调用后端API获取仪表盘数据
-        let response = await api.admin.getDashboardStats()
-
-        // 从axios响应中提取数据
-        response = this.extractResponseData(response)
-
-        // 如果不是默认'week'，则重新获取特定时间段的数据
-        if (this.timePeriod !== 'week') {
-          try {
-            const periodResponse = await api.admin.getDashboardStats({
-              params: { period: this.timePeriod }
-            })
-            if (periodResponse) {
-              response = this.extractResponseData(periodResponse)
-            }
-          } catch (err) {
-            console.warn('获取特定时间段数据失败，使用默认数据', err)
-          }
-        }
-
-        console.log('API处理后的数据:', response)
-
-        // 更新本地数据
-        if (response) {
-          console.log('正在处理数据，结构:', Object.keys(response))
-
-          if (response.stats) {
-            console.log('统计数据:', response.stats)
-            this.stats = response.stats
-          } else {
-            console.warn('未找到统计数据')
-          }
-
-          if (Array.isArray(response.revenueData)) {
-            console.log('收入数据:', response.revenueData.length)
-            this.revenueData = response.revenueData
-          } else {
-            console.warn('收入数据不是数组:', response.revenueData)
-          }
-
-          if (Array.isArray(response.popularDestinations)) {
-            console.log('热门目的地数据:', response.popularDestinations.length)
-            // 处理可能的乱码
-            this.popularDestinations = response.popularDestinations.map(item => {
-              // 如果name是乱码，用"目的地-N"替代
-              // eslint-disable-next-line no-useless-escape
-              if (item.name && (!/^[\u4e00-\u9fa5a-zA-Z0-9\s\-]+$/.test(item.name) || item.name.includes('\\u'))) {
-                return {
-                  name: `目的地-${item.value}`,
-                  value: item.value
-                }
-              }
-              return item
-            })
-          }
-
-          if (Array.isArray(response.seatUtilization)) {
-            // 处理乱码
-            this.seatUtilization = response.seatUtilization.map(item => {
-              // 替换可能的乱码为固定值
-              // eslint-disable-next-line no-useless-escape
-              if (item.name && (!/^[\u4e00-\u9fa5a-zA-Z0-9\s\-]+$/.test(item.name) || item.name.includes('\\u'))) {
-                if (item.name.includes('\\u4ecb')) { // 尝试识别国际航线
-                  return { name: '国际航线', value: item.value }
-                } else {
-                  return { name: '国内航线', value: item.value }
-                }
-              }
-              return item
-            })
-          }
-
-          if (Array.isArray(response.userGrowthData)) {
-            this.userGrowthData = response.userGrowthData
-          }
-
-          if (Array.isArray(response.orderStatusData)) {
-            // 处理乱码
-            this.orderStatusData = response.orderStatusData.map(item => {
-              // 替换可能的乱码为固定值
-              // eslint-disable-next-line no-useless-escape
-              if (item.name && (!/^[\u4e00-\u9fa5a-zA-Z0-9\s\-]+$/.test(item.name) || item.name.includes('\\u'))) {
-                // 根据value值大致确定状态
-                if (item.value > 800) {
-                  return { name: '待付款', value: item.value }
-                } else if (item.value > 10 && item.value < 20) {
-                  return { name: '已支付', value: item.value }
-                } else {
-                  return { name: '已取消', value: item.value }
-                }
-              }
-              return item
-            })
-          }
-        }
-      } catch (err) {
-        console.error('获取仪表盘数据失败:', err)
-        this.error = '获取仪表盘数据失败，请稍后再试'
+        const result = await api.admin.getDashboardStats({ period: this.timePeriod })
+        if (request !== this.request) return
+        this.stats = result.stats
+        this.period = result.period
+        this.conversion = result.bookingConversion
+        this.canManageSettings = result.can_manage_settings
+        this.revenueData = result.revenueData
+        this.popularDestinations = result.popularDestinations
+        this.seatUtilization = result.seatUtilization
+        this.userGrowthData = result.userGrowthData
+        this.orderStatusData = result.orderStatusData
+      } catch {
+        if (request === this.request) this.error = '获取仪表盘数据失败，请稍后再试'
       } finally {
-        this.loading = false
+        if (request === this.request) this.loading = false
       }
     },
-    startRealtimeUpdates() {
-      // 每5分钟刷新一次数据
-      this.refreshInterval = setInterval(() => {
-        this.refreshData()
-      }, 300000)
+    async refreshActivity() {
+      const request = ++this.liveRequest
+      try {
+        const data = await api.admin.analytics.getRealtimeData()
+        if (request === this.liveRequest) this.live = data.current
+      } catch {
+        if (request === this.liveRequest) this.live = null
+      }
     }
   },
   mounted() {
-    this.refreshData() // 初始化数据
-    this.startRealtimeUpdates()
+    this.refreshData()
+    let minutes = 0
+    this.refreshInterval = setInterval(() => {
+      if (document.hidden || this.loading) return
+      if (++minutes % 5 === 0) this.refreshData()
+      else this.refreshActivity()
+    }, 60000)
   },
-  beforeUnmount() {
-    // 清除定时器
-    if (this.refreshInterval) {
-      clearInterval(this.refreshInterval)
-    }
-  }
+  beforeUnmount() { clearInterval(this.refreshInterval) }
 }
 </script>
 
 <style scoped>
+.period-note { color: #52697e; font-size: 14px; line-height: 1.7; margin: 10px 0; }
+.activity { border-block: 1px solid #dce6ef; margin-bottom: 22px; padding: 14px 0 6px; }
+.activity h2 { color: #163b58; font-size: 17px; }
+.activity small { color: #52697e; font-weight: 400; font-size: 13px; }
+.activity-values { display: flex; gap: 12px 26px; margin-top: 14px; flex-wrap: wrap; color: #465e72; font-size: 14px; }
+.activity-values b { color: #074370; font-size: 18px; }
+.page-header, .header-actions { flex-wrap: wrap; gap: 12px; }
 .admin-dashboard {
-  padding: 20px 40px;
+  padding: 20px clamp(14px, 3vw, 40px);
   width: 100%;
   box-sizing: border-box;
 }

@@ -8,6 +8,10 @@ function cell(value) {
 export function exportCsv(filename, headers, rows) {
   const csv = [headers, ...rows].map(row => row.map(cell).join(',')).join('\r\n')
   const blob = new Blob(['\ufeff', csv], { type: 'text/csv;charset=utf-8' })
+  downloadCsv(filename, blob)
+}
+
+export function downloadCsv(filename, blob) {
   const link = document.createElement('a')
   link.href = URL.createObjectURL(blob)
   link.download = filename + '.csv'

@@ -35,8 +35,13 @@
                     </div>
                 </div>
 
-                <div v-if="order.status === 'pending' && !order.expired" class="payment-methods">
-                    <h3>选择支付方式</h3>
+                <el-alert v-if="order.status === 'pending' && expired" type="warning" show-icon
+                    :closable="false" title="支付时间已过，请返回订单查看最新状态。" />
+                <el-alert v-else-if="order.status === 'pending' && !demo" type="warning" show-icon
+                    :closable="false" title="当前未接入在线支付渠道，请勿转账。" />
+                <div v-if="canPay" class="payment-methods">
+                    <el-alert type="info" title="仅用于演示，将更新本地订单和支付记录，不会发起真实扣款。" :closable="false" show-icon />
+                    <h3>选择演示支付方式</h3>
                     <el-radio-group v-model="paymentMethod">
                         <el-radio value="alipay">
                             <div class="payment-option">
@@ -59,24 +64,18 @@
                     </el-radio-group>
                 </div>
 
-                <div v-if="order.status === 'pending' && paymentMethod" class="qr-code-section">
-                    <h3>请扫码完成支付</h3>
-                    <div class="qr-code-container">
-                        <img src="@/assets/qr.png" alt="支付二维码" class="qr-code" />
-                    </div>
-                    <div class="payment-tips">
-                        <p>请使用{{ paymentMethodLabel }}扫描上方二维码</p>
-                        <p>支付金额: <span class="price">¥{{ order.totalAmount.toFixed(2) }}</span></p>
-                        <el-button type="primary" @click="simulatePayment" class="payment-button">
-                            确认已支付
-                        </el-button>
-                    </div>
+                <div v-if="canPay" class="payment-tips">
+                    <p v-if="order.deadline">剩余支付时间 {{ timeLeft }}</p>
+                    <el-button type="primary" :loading="paying" :disabled="!paymentMethod"
+                        @click="confirmDemo" class="payment-button">
+                        确认演示支付 ¥{{ order.totalAmount.toFixed(2) }}
+                    </el-button>
                 </div>
 
                 <div v-if="paymentSuccess" class="payment-success">
                     <i class="el-icon-success success-icon"></i>
-                    <h2>支付成功</h2>
-                    <p>您的订单已完成支付</p>
+                    <h2>{{ demo ? '演示支付已完成' : '订单已付款' }}</h2>
+                    <p v-if="demo">订单状态已更新，未实际扣款。</p>
                     <div class="success-actions">
                         <el-button v-if="returnQuery" type="primary" @click="$router.push({ name: 'flights', query: returnQuery })">继续预订返程</el-button>
                         <el-button :type="returnQuery ? 'default' : 'primary'" @click="goToOrderDetail">查看订单详情</el-button>
@@ -84,9 +83,9 @@
                     </div>
                 </div>
 
-                <div v-if="!paymentMethod && !paymentSuccess" class="actions">
+                <div v-if="!paymentSuccess" class="actions">
                     <el-button @click="goBack">返回</el-button>
-                    <el-button v-if="order.status !== 'pending' || order.expired" type="primary" @click="goToOrderDetail">
+                    <el-button v-if="!canPay" type="primary" @click="goToOrderDetail">
                         查看订单详情
                     </el-button>
                 </div>
@@ -111,18 +110,20 @@ export default {
             isLoading: true,
             order: null,
             paymentMethod: '',
-            paymentSuccess: false,
+            paying: false,
+            timer: null,
+            now: Date.now(),
             returnQuery: null
         };
     },
     computed: {
-        paymentMethodLabel() {
-            const methodMap = {
-                'alipay': '支付宝',
-                'wechat': '微信',
-                'creditcard': '银联云闪付'
-            };
-            return methodMap[this.paymentMethod] || '';
+        demo() { return this.order?.mode === 'demo' },
+        expired() { return this.order?.deadline != null && this.now >= this.order.deadline },
+        canPay() { return this.demo && this.order?.status === 'pending' && !this.expired },
+        paymentSuccess() { return ['paid', 'completed'].includes(this.order?.status) },
+        timeLeft() {
+            const seconds = Math.max(0, Math.ceil((this.order.deadline - this.now) / 1000))
+            return Math.floor(seconds / 60) + ' 分 ' + seconds % 60 + ' 秒'
         },
         orderStatusText() {
             if (!this.order) return '';
@@ -136,7 +137,7 @@ export default {
                 'refunded': '已退款'
             };
 
-            if (this.order.status === 'pending' && this.order.expired) return '支付已超时';
+            if (this.order.status === 'pending' && this.expired) return '支付已超时';
             return statusMap[this.order.status] || '未知状态';
         },
         statusClass() {
@@ -154,59 +155,61 @@ export default {
             return classMap[this.order.status] || '';
         }
     },
-    created() {
-        this.fetchOrderDetail();
+    watch: {
+        '$route.params.orderId': { immediate: true, handler() { this.fetchOrderDetail() } }
     },
+    beforeUnmount() { clearInterval(this.timer) },
     methods: {
-        fetchOrderDetail() {
-            const orderId = this.$route.params.orderId;
-
-            // 使用真实API获取订单详情
-            api.orders.getDetail(orderId)
-                .then(response => {
-                    const data = response.data || response;
-
-                    this.order = {
-                        id: data.id,
-                        orderNumber: data.order_number,
-                        totalAmount: parseFloat(data.total_amount || data.total_price || 0),
-                        expired: Boolean(data.expires_at && Number(data.remaining_time) <= 0),
-                        status: data.status || 'pending'
-                    };
-                    const ticket = data.tickets?.find(item => item.status === 'valid');
-                    if (this.$route.query.returnDate && ticket) {
-                        this.returnQuery = {
-                            from: ticket.arrival_city,
-                            to: ticket.departure_city,
-                            date: this.$route.query.returnDate,
-                            after: ticket.arrival_time,
-                            passengers: data.tickets.filter(item => item.status === 'valid').length,
-                            cabin: ticket.cabin_class
-                        };
-                        this.paymentSuccess = data.status === 'paid';
+        async fetchOrderDetail() {
+            const orderId = this.$route.params.orderId
+            if (!orderId) return
+            clearInterval(this.timer)
+            this.order = null
+            this.paymentMethod = ''
+            this.returnQuery = null
+            this.isLoading = true
+            try {
+                const data = await api.orders.getDetail(orderId)
+                if (this.$route.params.orderId !== orderId) return
+                this.now = Date.now()
+                this.order = {
+                    id: data.id, orderNumber: data.order_number, mode: data.payment_mode,
+                    totalAmount: Number(data.total_amount ?? data.total_price),
+                    deadline: data.expires_at ? this.now + Number(data.remaining_time) * 1000 : null,
+                    status: data.status
+                }
+                if (this.canPay && this.order.deadline) {
+                    this.timer = setInterval(() => {
+                        this.now = Date.now()
+                        if (!this.canPay) {
+                            clearInterval(this.timer)
+                            if (this.expired && this.order?.status === 'pending' && !this.paying) this.fetchOrderDetail()
+                        }
+                    }, 1000)
+                }
+                const valid = data.tickets.filter(item => item.status === 'valid')
+                const ticket = valid[0]
+                if (this.$route.query.returnDate && ticket) {
+                    this.returnQuery = {
+                        from: ticket.arrival_city, to: ticket.departure_city,
+                        date: this.$route.query.returnDate, after: ticket.arrival_time,
+                        passengers: valid.length, cabin: ticket.cabin_class
                     }
-                    this.isLoading = false;
-                })
-                .catch(error => {
-                    console.error('获取订单失败:', error);
-                    this.$message.error('获取订单信息失败');
-                    this.isLoading = false;
-                });
+                }
+            } catch { /* 错误由拦截器及页面显示 */ }
+            finally { if (this.$route.params.orderId === orderId) this.isLoading = false }
         },
 
-        async simulatePayment() {
-            if (this.isLoading || !this.order || this.paymentSuccess) return;
-            this.isLoading = true;
+        async confirmDemo() {
+            if (this.paying || !this.canPay || !this.paymentMethod) return
+            this.paying = true
+            const order = this.order
             try {
-                await api.orders.pay(this.order.id, { payment_method: this.paymentMethod });
-                this.order.status = 'paid';
-                this.paymentSuccess = true;
-                this.$message.success('支付成功！');
-            } catch (error) {
-                this.$message.error(error.data?.detail || error.message || '支付失败，请稍后重试');
-            } finally {
-                this.isLoading = false;
-            }
+                const result = await api.orders.pay(order.id, { payment_method: this.paymentMethod })
+                if (this.order === order) order.status = result.status
+            } catch {
+                if (this.order === order) await this.fetchOrderDetail()
+            } finally { this.paying = false }
         },
 
         goToOrderDetail() {
@@ -394,29 +397,7 @@ export default {
     border-radius: 4px;
 }
 
-.qr-code-section {
-    margin: 30px 0;
-    text-align: center;
-}
-
-.qr-code-section h3 {
-    margin-bottom: 20px;
-}
-
-.qr-code-container {
-    display: flex;
-    justify-content: center;
-    margin-bottom: 20px;
-}
-
-.qr-code {
-    width: 200px;
-    height: 200px;
-    border: 1px solid #eee;
-    padding: 10px;
-    border-radius: 8px;
-    background-color: white;
-}
+.payment-methods h3 { margin-top: 18px; }
 
 .payment-tips {
     color: #666;

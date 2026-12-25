@@ -77,6 +77,7 @@ class TokenManager {
       id: user.id,
       username: user.username,
       role: user.is_admin ? 'admin' : user.role,
+      can_manage_settings: Boolean(user.can_manage_settings),
       email: user.email
     }))
   }

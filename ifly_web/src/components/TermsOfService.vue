@@ -43,8 +43,10 @@
             <h3>10. 适用法律</h3>
             <p>这些条款受中华人民共和国法律管辖，任何争议应提交至有管辖权的中国法院解决。</p>
 
-            <h3>11. 联系我们</h3>
-            <p>如果您对这些服务条款有任何疑问，请通过 support@ifly.com 与我们联系。</p>
+            <template v-if="site.contact_email || site.contact_phone">
+                <h3>11. 联系我们</h3>
+                <p>如有疑问，请通过 {{ site.contact_email || site.contact_phone }} 联系我们。</p>
+            </template>
         </div>
         <template #footer>
             <span class="dialog-footer">
@@ -55,7 +57,9 @@
 </template>
 
 <script>
+import { site } from '@/services/site'
 export default {
+    setup: () => ({ site }),
     name: 'TermsOfService',
     props: {
         visible: {

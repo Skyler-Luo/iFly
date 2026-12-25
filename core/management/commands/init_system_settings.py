@@ -62,7 +62,7 @@ class Command(BaseCommand):
             },
             {
                 'key': 'logo_url',
-                'value': '/static/images/logo.png',
+                'value': '',
                 'description': 'Logo 图片 URL'
             },
             {
@@ -72,27 +72,27 @@ class Command(BaseCommand):
             },
             {
                 'key': 'contact_email',
-                'value': 'support@ifly.example.com',
+                'value': '',
                 'description': '联系邮箱'
             },
             {
                 'key': 'contact_phone',
-                'value': '400-888-8888',
+                'value': '',
                 'description': '联系电话'
             },
             {
                 'key': 'contact_address',
-                'value': '北京市朝阳区xxx大厦',
+                'value': '',
                 'description': '联系地址'
             },
             {
                 'key': 'copyright_text',
-                'value': '© 2024 iFly. All rights reserved.',
+                'value': '',
                 'description': '版权声明文本'
             },
             {
                 'key': 'icp_number',
-                'value': '京ICP备xxxxxxxx号',
+                'value': '',
                 'description': 'ICP备案号'
             },
         ]

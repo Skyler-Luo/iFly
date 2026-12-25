@@ -99,6 +99,31 @@ class UserAPITest(APITestCase):
         self.assertEqual(response.data['user']['username'], 'testuser')
 
 
+    def test_independent_logins_and_revocation(self):
+        from rest_framework.test import APIClient
+        from .models import LoginSession
+
+        credentials = {'username': 'testuser', 'password': 'testpassword123'}
+        sessions_url = reverse('login-sessions')
+        clients = [APIClient(), APIClient()]
+        for client in clients:
+            result = client.post(reverse('login'), credentials, format='json')
+            self.assertEqual(result.status_code, 200, result.data)
+            client.credentials(HTTP_AUTHORIZATION='Token ' + result.data['token'])
+        first, second = clients
+        rows = first.get(sessions_url).json()['sessions']
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(sum(r['current'] for r in rows), 1)
+        self.assertFalse(any('digest' in row for row in rows))
+        other = next(row['id'] for row in rows if not row['current'])
+        self.assertEqual(first.delete(reverse('login-session', args=[other])).status_code, 204)
+        self.assertEqual(second.get(sessions_url).status_code, 401)
+        self.assertEqual(first.get(sessions_url).status_code, 200)
+        self.assertEqual(first.post(reverse('logout')).status_code, 200)
+        self.assertEqual(first.get(sessions_url).status_code, 401)
+        self.assertFalse(LoginSession.objects.filter(user__username=credentials['username']).exists())
+
+
 class PassengerAPITest(APITestCase):
     """测试乘客API及相关功能"""
     def setUp(self):

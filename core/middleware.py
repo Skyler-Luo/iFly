@@ -2,53 +2,38 @@ from .models import SystemLog
 from django.utils import timezone
 import logging
 from django.http import JsonResponse
-from django.contrib.auth import get_user_model
 
 logger = logging.getLogger(__name__)
-User = get_user_model()
+
 
 class SystemLogMiddleware:
-    """中间件：记录用户的关键操作日志"""
+    """汇总成功的搜索、预订页访问和已认证写操作，不保存请求体及查询参数。"""
+
     def __init__(self, get_response):
         self.get_response = get_response
 
     def __call__(self, request):
-        # 在请求到达视图前，先保存一份请求体数据的副本
-        if request.method in ['POST', 'PUT', 'PATCH', 'DELETE']:
-            # 跳过admin路径的日志记录，避免与admin视图冲突
-            if request.path.startswith('/admin/'):
-                return self.get_response(request)
-
-            try:
-                # 安全地获取请求体，可能会抛出异常
-                request._body_copy = request.body
-            except Exception:
-                request._body_copy = b''
-
-        # 继续处理请求
         response = self.get_response(request)
+        if not request.path.startswith('/api/') or not 200 <= response.status_code < 300:
+            return response
+        user = getattr(request, 'user', None)
+        user_id = user.pk if user and user.is_authenticated else None
+        route = getattr(request.resolver_match, 'url_name', '') or ''
+        if request.method == 'GET' and route in ('flight-search', 'flight-booking-info'):
+            action = route
+        elif user_id and request.method in ('POST', 'PUT', 'PATCH', 'DELETE'):
+            action = f"{request.method} {route or 'api'}"
+        else:
+            return response
+        try:
+            SystemLog.objects.create(
+                user_id=user_id, action=action[:50],
+                detail=str(response.status_code), ip_address=''
+            )
+        except Exception:
+            logger.exception('写入操作日志失败')
+        return response
 
-        # 仅记录已登录用户的写操作
-        if (hasattr(request, 'user') and request.user.is_authenticated and 
-                request.method in ['POST', 'PUT', 'PATCH', 'DELETE'] and
-                not request.path.startswith('/admin/')):
-            try:
-                action = f"{request.method} {request.path}"
-                detail = ''
-                if hasattr(request, '_body_copy'):
-                    detail = request._body_copy.decode('utf-8', errors='replace')
-                ip = request.META.get('REMOTE_ADDR') or ''
-                SystemLog.objects.create(
-                    user=request.user,
-                    action=action,
-                    detail=detail,
-                    ip_address=ip
-                )
-            except Exception as e:
-                # 记录日志时发生错误不应阻止正常响应
-                print(f"日志记录失败: {str(e)}")
-                
-        return response 
 
 class CORSMiddleware:
     """
@@ -120,7 +105,12 @@ class FlightStatusUpdateMiddleware:
             
             try:
                 from flight.services import FlightStatusService
+                from booking.services import TimeoutService
                 FlightStatusService.run_all_updates()
+                # 每轮限制清理量，避免积压订单拖慢请求；并发时由订单锁和状态复核保证只释放一次。
+                result = TimeoutService.process_all_expired_orders(limit=25)
+                if result['failed']:
+                    logger.warning('超时订单有 %s 笔未处理，下一轮将复核', result['failed'])
                 FlightStatusUpdateMiddleware._last_update = now
             except Exception as e:
                 logger.error(f"航班状态更新失败: {e}")

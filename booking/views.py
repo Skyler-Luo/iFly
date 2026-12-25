@@ -1,6 +1,7 @@
 import logging
 from datetime import timedelta
 
+from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 from django_filters.rest_framework import DjangoFilterBackend
@@ -11,6 +12,7 @@ from rest_framework.response import Response
 from accounts.permissions import is_app_admin
 from rest_framework.exceptions import ValidationError
 
+from core.config.airport_data import boarding_airports
 from core.services import SettingsService
 from core.utils import mask_id_number
 from flight.models import Flight
@@ -19,7 +21,9 @@ from flight.serializers import FlightSerializer
 from payments.services import cancel_order, change_order_status, pay_order
 from .filters import OrderFilter, TicketFilter
 from .models import Order, Ticket
-from .serializers import OrderCreateSerializer, OrderSerializer, TicketSerializer
+from .serializers import (
+    CheckinLookupSerializer, OrderActionSerializer, OrderCreateSerializer, OrderSerializer, TicketSerializer,
+)
 from .services import InventoryService, ReschedulingService, TimeoutService
 
 
@@ -49,7 +53,7 @@ class OrderViewSet(viewsets.ModelViewSet):
             'tickets__flight'
         )
         
-        if is_app_admin(user):
+        if is_app_admin(user) and self.request.query_params.get("mine") != "1":
             return queryset
         return queryset.filter(user=user)
 
@@ -73,6 +77,13 @@ class OrderViewSet(viewsets.ModelViewSet):
         # 如果通过order_number无法找到，回退到默认行为（通过ID查询）
         return super().get_object()
         
+    def retrieve(self, request, *args, **kwargs):
+        order = self.get_object()
+        if order.status == 'pending' and order.expires_at and order.expires_at <= timezone.now():
+            TimeoutService.cancel_expired_order(order)
+            order = self.get_object()
+        return Response(self.get_serializer(order).data)
+
     def list(self, request, *args, **kwargs):
         """
         获取订单列表，添加详细的日志
@@ -102,7 +113,9 @@ class OrderViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=['post'])
     def cancel(self, request, pk=None):
-        order = cancel_order(self.get_object())
+        action_data = OrderActionSerializer(data=request.data)
+        action_data.is_valid(raise_exception=True)
+        order = cancel_order(self.get_object(), **action_data.validated_data)
         return Response(self.get_serializer(order).data)
 
     @action(detail=True, methods=['get'], url_path='remaining-time', permission_classes=[permissions.IsAuthenticated])
@@ -150,73 +163,32 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
         # 使用select_related优化查询
         queryset = Ticket.objects.select_related('order__user', 'flight')
         
-        if is_app_admin(user):
+        if is_app_admin(user) and self.request.query_params.get("mine") != "1":
             return queryset
         return queryset.filter(order__user=user)
 
-    @action(detail=False, methods=['post'], url_path='search-for-checkin',
-            permission_classes=[permissions.AllowAny])
+    @action(detail=False, methods=['post'], url_path='search-for-checkin')
     def search_for_checkin(self, request):
-        """
-        通过票号和证件号搜索机票（用于值机）。
-        
-        POST /api/bookings/tickets/search-for-checkin/
-        
-        请求体:
-        {
-            "ticket_number": "8881234567890",
-            "id_number": "110101199001011234",
-            "passenger_name": "张三",  // 可选
-            "flight_number": "CA1234"  // 可选
-        }
-        
-        返回机票ID，用于后续值机操作。
-        """
-        ticket_number = request.data.get('ticket_number')
-        id_number = request.data.get('id_number')
-        passenger_name = request.data.get('passenger_name')
-        flight_number = request.data.get('flight_number')
-        
-        # 验证必填字段
-        if not ticket_number:
+        lookup = CheckinLookupSerializer(data=request.data)
+        lookup.is_valid(raise_exception=True)
+        data = lookup.validated_data
+        queryset = self.get_queryset().filter(
+            order__user=request.user,
+            ticket_number=data['ticket_number'],
+            passenger_id_number__iexact=data['id_number'],
+            order__contact_phone=data['phone'],
+        )
+        if 'passenger_name' in data:
+            queryset = queryset.filter(passenger_name=data['passenger_name'])
+        if 'flight_number' in data:
+            queryset = queryset.filter(flight__flight_number__iexact=data['flight_number'])
+        ticket = queryset.first()
+        if not ticket:
             return Response(
-                {'detail': '请输入票号'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-        if not id_number:
-            return Response(
-                {'detail': '请输入证件号'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-        
-        # 搜索机票
-        queryset = Ticket.objects.select_related('flight', 'order')
-        
-        try:
-            ticket = queryset.get(
-                ticket_number=ticket_number,
-                passenger_id_number=id_number
-            )
-        except Ticket.DoesNotExist:
-            return Response(
-                {'detail': '未找到匹配的机票，请检查票号和证件号是否正确'},
+                {'detail': '当前账户下未找到匹配的机票，请核对票号、旅客信息和订单联系人手机号'},
                 status=status.HTTP_404_NOT_FOUND
             )
-        
-        # 可选：验证乘客姓名
-        if passenger_name and ticket.passenger_name != passenger_name:
-            return Response(
-                {'detail': '乘客姓名不匹配'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-        
-        # 可选：验证航班号
-        if flight_number and ticket.flight.flight_number != flight_number:
-            return Response(
-                {'detail': '航班号不匹配'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-        
+
         # 检查机票状态
         if ticket.status != 'valid':
             status_labels = {
@@ -254,13 +226,17 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
     @action(detail=True, methods=['post'], permission_classes=[permissions.IsAuthenticated])
     def refund(self, request, pk=None):
         ticket = self.get_object()
-        cancel_order(ticket.order, refund=True, ticket_id=ticket.pk)
+        action_data = OrderActionSerializer(data=request.data)
+        action_data.is_valid(raise_exception=True)
+        cancel_order(ticket.order, refund=True, ticket_id=ticket.pk, **action_data.validated_data)
         ticket.refresh_from_db()
         return Response(self.get_serializer(ticket).data)
 
     @staticmethod
     def _flight_gate(flight):
-        # 同一航班沿用首张登机牌的登机口，未分配时如实提示。
+        if flight.gate:
+            return flight.gate
+        # 兼容已经分配登机口的历史登机牌。
         return (flight.ticket_set.filter(checked_in=True, status__in=['valid', 'used'])
                 .exclude(gate__isnull=True).exclude(gate='').order_by('checked_in_at', 'pk')
                 .values_list('gate', flat=True).first() or '待公布')
@@ -297,12 +273,8 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
 
         # 计算登机口和登机时间
         gate = self._flight_gate(flight)
-        boarding_time = flight.departure_time - timedelta(minutes=30)
+        boarding_time = flight.boarding_time
         
-        # 获取机场信息
-        from core.config.airport_data import get_airport_info
-        departure_airport_info = get_airport_info(flight.departure_city)
-        arrival_airport_info = get_airport_info(flight.arrival_city)
         
         # 证件号码脱敏：保留前4位和后4位，中间用星号替代，长度保持不变
         masked_id_number = mask_id_number(ticket.passenger_id_number)
@@ -319,8 +291,7 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
             'arrival_city': flight.arrival_city,
             'departure_time': flight.departure_time,
             'arrival_time': flight.arrival_time,
-            'departure_airport': f"{flight.departure_city}{departure_airport_info['name']}",
-            'arrival_airport': f"{flight.arrival_city}{arrival_airport_info['name']}",
+            **boarding_airports(flight),
             'current_seat': ticket.seat_number,
             'cabin_class': ticket.cabin_class,
             'gate': gate,
@@ -337,7 +308,6 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
         """办理值机"""
         import uuid
         
-        from core.config.airport_data import get_airport_info
         
         ticket = self.get_object()
         order = Order.objects.select_for_update().get(pk=ticket.order_id)
@@ -367,7 +337,7 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
         # 生成登机牌编号和登机口
         boarding_pass_number = f"BP{uuid.uuid4().hex[:8].upper()}"
         gate = self._flight_gate(flight)
-        boarding_time = flight.departure_time - timedelta(minutes=30)
+        boarding_time = flight.boarding_time
         
         # 标记为已值机并保存登机牌信息到数据库
         ticket.checked_in = True
@@ -376,9 +346,6 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
         ticket.gate = gate
         ticket.save()
         
-        # 获取机场信息
-        departure_airport_info = get_airport_info(flight.departure_city)
-        arrival_airport_info = get_airport_info(flight.arrival_city)
         
         # 舱位等级显示名称
         cabin_class_display = ticket.get_cabin_class_display()
@@ -394,10 +361,7 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
                 'airline_name': flight.airline_name,
                 'departure_city': flight.departure_city,
                 'arrival_city': flight.arrival_city,
-                'departure_city_code': departure_airport_info['code'],
-                'arrival_city_code': arrival_airport_info['code'],
-                'departure_airport': f"{flight.departure_city}{departure_airport_info['name']}",
-                'arrival_airport': f"{flight.arrival_city}{arrival_airport_info['name']}",
+                **boarding_airports(flight),
                 'departure_time': flight.departure_time,
                 'arrival_time': flight.arrival_time,
                 'flight_date': timezone.localdate(flight.departure_time).isoformat(),
@@ -413,7 +377,6 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
     def boarding_pass(self, request, pk=None):
         """获取已值机机票的登机牌信息"""
         
-        from core.config.airport_data import get_airport_info
         
         ticket = self.get_object()
         flight = ticket.flight
@@ -427,15 +390,12 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST
             )
         
-        # 获取机场信息
-        departure_airport_info = get_airport_info(flight.departure_city)
-        arrival_airport_info = get_airport_info(flight.arrival_city)
         
         # 舱位等级显示名称
         cabin_class_display = ticket.get_cabin_class_display()
         
         # 计算登机时间
-        boarding_time = flight.departure_time - timedelta(minutes=30)
+        boarding_time = flight.boarding_time
         
         return Response({
             'boarding_pass': {
@@ -446,16 +406,13 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
                 'airline_name': flight.airline_name,
                 'departure_city': flight.departure_city,
                 'arrival_city': flight.arrival_city,
-                'departure_city_code': departure_airport_info['code'],
-                'arrival_city_code': arrival_airport_info['code'],
-                'departure_airport': f"{flight.departure_city}{departure_airport_info['name']}",
-                'arrival_airport': f"{flight.arrival_city}{arrival_airport_info['name']}",
+                **boarding_airports(flight),
                 'departure_time': flight.departure_time,
                 'arrival_time': flight.arrival_time,
                 'flight_date': timezone.localdate(flight.departure_time).isoformat(),
                 'seat_number': ticket.seat_number,
                 'cabin_class': cabin_class_display,
-                'gate': ticket.gate,
+                'gate': flight.gate or ticket.gate or '待公布',
                 'boarding_time': boarding_time,
                 'checked_in_at': ticket.checked_in_at
             }
@@ -593,6 +550,7 @@ class TicketViewSet(viewsets.ReadOnlyModelViewSet):
                 'original_cabin_class_display': cabin_class_display.get(ticket.cabin_class, ticket.cabin_class),
                 'target_cabin_class': target_cabin_class or ticket.cabin_class,
                 'target_cabin_class_display': cabin_class_display.get(target_cabin_class or ticket.cabin_class, target_cabin_class or ticket.cabin_class),
+                'payment_mode': 'demo' if settings.DEMO_PAYMENTS_ENABLED else 'unavailable',
                 'fee_info': {
                     'original_price': str(fee_info['original_price']),
                     'new_price': str(fee_info['new_price']),

@@ -17,7 +17,8 @@
         :sm="12"
         :md="8"
       >
-        <el-card class="route-card" shadow="hover" @click="selectRoute(route)">
+        <el-card class="route-card" shadow="hover" role="link" tabindex="0"
+          @click="selectRoute(route)" @keydown.enter="selectRoute(route)">
           <div class="route-info">
             <span class="city departure">{{ route.departure_city }}</span>
             <div class="route-arrow">
@@ -25,8 +26,12 @@
             </div>
             <span class="city arrival">{{ route.arrival_city }}</span>
           </div>
-          <div class="route-meta">
-            <span v-if="route.predicted_score !== undefined" class="score">
+          <div class="flight-offer">
+            <span>{{ route.date }} · {{ route.flight_number }}</span>
+            <strong>{{ cabinNames[route.cabin_class] }} ¥{{ route.fare }}</strong>
+          </div>
+          <div v-if="route.predicted_score != null || route.booking_count" class="route-meta">
+            <span v-if="route.predicted_score != null" class="score">
               <span class="score-label">推荐指数:</span>
               <el-rate
                 :model-value="scoreToStars(route.predicted_score)"
@@ -37,7 +42,7 @@
             </span>
             <span v-if="route.booking_count" class="booking-count">
               <el-icon><Ticket /></el-icon>
-              {{ route.booking_count }} 人已预订
+              累计售出 {{ route.booking_count }} 张
             </span>
           </div>
           <div class="route-reason">
@@ -50,11 +55,11 @@
     
     <!-- 无数据时显示空状态 -->
     <div v-else class="empty-state">
-      <el-empty description="暂无推荐航线">
+      <el-empty :description="failed ? '推荐航线加载失败' : '当前没有可预订的后续班次'">
         <template #image>
           <el-icon class="empty-icon"><Plane /></el-icon>
         </template>
-        <p class="empty-tip">航线数据正在准备中，敬请期待</p>
+        <el-button @click="fetchRecommendations">重新查询</el-button>
       </el-empty>
     </div>
   </div>
@@ -81,6 +86,8 @@ export default {
   data() {
     return {
       recommendations: [],
+      cabinNames: { economy: '经济舱', business: '商务舱', first: '头等舱' },
+      failed: false,
       recommendationType: '',
       loading: false
     }
@@ -89,12 +96,12 @@ export default {
     title() {
       return this.recommendationType === 'collaborative'
         ? '为您推荐的航线'
-        : '热门航线推荐'
+        : '近期可订航线'
     },
     subtitle() {
       return this.recommendationType === 'collaborative'
         ? '基于您的出行偏好，为您精选以下航线'
-        : '发现最受欢迎的航线目的地'
+        : '按已售票数排序，展示最近有余票的班次和舱位票价'
     }
   },
   mounted() {
@@ -103,32 +110,27 @@ export default {
   methods: {
     async fetchRecommendations() {
       this.loading = true
+      this.failed = false
       try {
         const response = await api.recommendations.getRouteRecommendations({
           limit: this.limit
         })
         this.recommendations = response.recommendations || []
         this.recommendationType = response.recommendation_type || 'popular'
-      } catch (error) {
-        console.error('获取推荐航线失败:', error)
+      } catch {
+        this.failed = true
         this.recommendations = []
       } finally {
         this.loading = false
       }
     },
     selectRoute(route) {
-      this.$emit('route-selected', {
-        from: route.departure_city,
-        to: route.arrival_city
-      })
-      // 跳转到航班搜索页面
-      this.$router.push({
-        path: '/flights',
-        query: {
-          from: route.departure_city,
-          to: route.arrival_city
-        }
-      })
+      const query = {
+        from: route.departure_city, to: route.arrival_city,
+        date: route.date, cabin: route.cabin_class
+      }
+      this.$emit('route-selected', query)
+      this.$router.push({ name: 'flights', query })
     },
     scoreToStars(score) {
       // 将 0-1 的评分转换为 0-5 的星级，支持半星
@@ -139,6 +141,17 @@ export default {
 </script>
 
 <style scoped>
+.flight-offer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  justify-content: space-between;
+  align-items: baseline;
+  color: #405572;
+  font-size: 14px;
+}
+.flight-offer strong { color: #0050a6; }
+.route-card:focus-visible { outline: 3px solid #277acc; }
 .recommended-routes {
   margin: 0;
   max-width: 100%;

@@ -111,20 +111,17 @@ export default {
                     try {
                         const response = await api.auth.login({
                             username: loginForm.username,
-                            password: loginForm.password
+                            password: loginForm.password,
+                            remember: loginForm.remember
                         });
 
                         if (!response.token || !response.user) {
                             throw new Error('服务器响应格式不正确')
                         }
 
-                        // 使用安全的token管理器
-                        // 记住我：30天，否则：关闭浏览器后失效（使用 sessionStorage）
-                        if (loginForm.remember) {
-                            tokenManager.setToken(response.token, response.user, 30 * 24 * 60 * 60 * 1000) // 30天
-                        } else {
-                            tokenManager.setToken(response.token, response.user, 24 * 60 * 60 * 1000, true) // 24小时，使用 session
-                        }
+                        const lifetime = response.expires_at ? Date.parse(response.expires_at) - Date.now()
+                            : (loginForm.remember ? 30 : 1) * 86400000
+                        tokenManager.setToken(response.token, response.user, lifetime, !loginForm.remember)
 
                         window.dispatchEvent(new CustomEvent('user-login', {
                             detail: {

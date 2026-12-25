@@ -291,7 +291,7 @@ class SettingsHistoryView(APIView):
             limit (optional): 返回记录数量限制，默认50
         """
         category = request.query_params.get('category')
-        limit = int(request.query_params.get('limit', 50))
+        limit = serializers.IntegerField(min_value=1, max_value=500).run_validation(request.query_params.get('limit', 50))
         
         history = SettingsService.get_settings_history(category, limit)
         

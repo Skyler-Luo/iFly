@@ -8,7 +8,9 @@ import csv
 import io
 import logging
 
-from django.contrib.auth import authenticate
+from django.contrib.auth import authenticate, logout
+from django.db import transaction
+from django.utils import timezone
 from django.core.files.base import ContentFile
 from django.http import HttpResponse
 from rest_framework import (
@@ -27,7 +29,8 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .filters import PassengerFilter
-from .models import Passenger, User
+from .authentication import issue_session, revoke_all
+from .models import LoginSession, Passenger, User
 from .permissions import IsAdminUser, IsOwnerOrAdmin, IsPassengerOwnerOrAdmin, is_app_admin
 from .serializers import (
     AdminUserSerializer,
@@ -54,6 +57,7 @@ class UserLoginView(APIView):
     """用户登录视图，支持用户名或邮箱登录。"""
 
     permission_classes = [permissions.AllowAny]
+    authentication_classes = []
 
     def post(self, request):
         """处理用户登录请求，支持用户名或邮箱。"""
@@ -86,10 +90,11 @@ class UserLoginView(APIView):
                     {"error": "账户已被禁用，请联系管理员"},
                     status=status.HTTP_400_BAD_REQUEST
                 )
-            token, _ = Token.objects.get_or_create(user=user)
+            remember = request.data.get('remember') in (True, 'true', '1')
+            token, expiry = issue_session(user, request, remember)
             serializer = UserSerializer(user, context={'request': request})
             return Response({
-                'token': token.key,
+                'token': token, 'expires_at': expiry,
                 'user': serializer.data
             })
         return Response(
@@ -101,23 +106,45 @@ class UserLoginView(APIView):
 class UserLogoutView(APIView):
     """用户登出视图。"""
 
-    permission_classes = [permissions.AllowAny]  # 允许无认证访问
+    permission_classes = [permissions.AllowAny]
 
     def post(self, request):
-        """处理用户登出请求。"""
-        try:
-            # 如果用户已认证，尝试删除 Token
-            if request.user and request.user.is_authenticated:
-                if hasattr(request.user, 'auth_token'):
-                    request.user.auth_token.delete()
-            return Response(
-                {"success": "成功登出"}, status=status.HTTP_200_OK
-            )
-        except Exception:
-            # 即使删除 token 失败，也返回成功
-            return Response(
-                {"success": "成功登出"}, status=status.HTTP_200_OK
-            )
+        if isinstance(request.auth, (LoginSession, Token)):
+            request.auth.delete()
+        elif request.user.is_authenticated:
+            logout(request)
+        return Response({'success': '成功登出'})
+
+
+class LoginSessionsView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        sessions = request.user.login_sessions.filter(expires_at__gt=timezone.now())
+        current = request.auth.pk if isinstance(request.auth, LoginSession) else None
+        return Response({
+            'sessions': [
+                {**row, 'current': row['id'] == current}
+                for row in sessions.values('id', 'device', 'created_at', 'last_seen_at', 'expires_at')
+            ],
+            'legacy': isinstance(request.auth, Token),
+        })
+
+    @transaction.atomic
+    def delete(self, request, pk=None):
+        user = User.objects.select_for_update().get(pk=request.user.pk)
+        sessions = user.login_sessions.all()
+        if isinstance(request.auth, LoginSession):
+            sessions = sessions.exclude(pk=request.auth.pk)
+        if pk is not None:
+            deleted, _ = sessions.filter(pk=pk).delete()
+            if not deleted:
+                return Response({'detail': '该登录记录已失效或属于当前登录'}, status=404)
+        else:
+            sessions.delete()
+            if not isinstance(request.auth, Token):
+                Token.objects.filter(user=user).delete()
+        return Response(status=204)
 
 
 class UserProfileView(generics.RetrieveUpdateAPIView):
@@ -194,33 +221,17 @@ class ChangePasswordView(generics.UpdateAPIView):
         """获取当前登录用户。"""
         return self.request.user
 
+    @transaction.atomic
     def update(self, request, *args, **kwargs):
-        """处理密码修改请求。"""
-        user = self.get_object()
         serializer = self.get_serializer(data=request.data)
-
-        if serializer.is_valid():
-            # 检查旧密码
-            if not user.check_password(serializer.data.get('old_password')):
-                return Response(
-                    {"old_password": ["旧密码不正确"]},
-                    status=status.HTTP_400_BAD_REQUEST
-                )
-
-            # 设置新密码
-            user.set_password(serializer.data.get('new_password'))
-            user.save()
-
-            # 更新 token
-            Token.objects.filter(user=user).delete()
-            token = Token.objects.create(user=user)
-
-            return Response({
-                'token': token.key,
-                'message': '密码修改成功'
-            }, status=status.HTTP_200_OK)
-
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        serializer.is_valid(raise_exception=True)
+        user = User.objects.select_for_update().get(pk=request.user.pk)
+        if not user.check_password(serializer.validated_data['old_password']):
+            raise ValidationError({'old_password': ['旧密码不正确']})
+        user.set_password(serializer.validated_data['new_password'])
+        user.save(update_fields=['password'])
+        revoke_all(user)
+        return Response({'message': '密码修改成功，请重新登录'})
 
 
 class PassengerViewSet(viewsets.ModelViewSet):

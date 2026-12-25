@@ -22,7 +22,9 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 SECRET_KEY = os.environ.get('SECRET_KEY', 'django-insecure-lk0(ob9&$+3#ka64^@s%#vmz687=^2a#qx-mfoc#32!e-!nhp1')
 
 # 调试模式
-DEBUG = True
+DEBUG = os.environ.get('DEBUG', 'true').lower() in ('true', '1', 'yes')
+# 仅本地演示可直接确认支付。生产设置单独关闭。
+DEMO_PAYMENTS_ENABLED = DEBUG and os.environ.get('IFLY_DEMO_PAYMENTS', '1') == '1'
 
 # 域名访问权限
 ALLOWED_HOSTS = ["*"]
@@ -156,7 +158,7 @@ REST_FRAMEWORK = {
     ],
     'DEFAULT_SCHEMA_CLASS': 'rest_framework.schemas.coreapi.AutoSchema',
     'DEFAULT_AUTHENTICATION_CLASSES': [
-        'rest_framework.authentication.TokenAuthentication',
+        'accounts.authentication.SessionTokenAuthentication',
         'rest_framework.authentication.SessionAuthentication',
     ],
     'DEFAULT_THROTTLE_CLASSES': [

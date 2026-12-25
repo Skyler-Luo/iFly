@@ -41,7 +41,7 @@
 
             <div class="flight-price">
                 <div class="price-label">价格:</div>
-                <div class="price-amount">¥{{ calculateCabinPrice() }}</div>
+                <div class="price-amount">{{ flight.cabin_price == null ? '待确认' : yuan(flight.cabin_price) }}</div>
                 <div class="price-unit">/ 人</div>
             </div>
         </div>
@@ -53,7 +53,10 @@
             </div>
             <div class="detail-item">
                 <i class="el-icon-suitcase"></i>
-                <span>行李额度: {{ flight.baggage_allowance ?? flight.baggageAllowance ?? 20 }}kg</span>
+                <span>行李额度: {{ flight.baggage_allowance == null ? '待确认' : flight.baggage_allowance + 'kg' }}</span>
+            </div>
+            <div class="detail-item" v-if="flight.direct_flight != null">
+                <span>{{ flight.direct_flight ? '直飞' : '经停' }}</span>
             </div>
             <div class="detail-item" v-if="flight.meal_service || flight.mealService">
                 <i class="el-icon-food"></i>
@@ -61,13 +64,14 @@
             </div>
             <div class="detail-item">
                 <i class="el-icon-warning"></i>
-                <span>剩余座位: {{ flight.available_seats || flight.availableSeats || 0 }}个</span>
+                <span>剩余座位: {{ flight.available_seats ?? flight.availableSeats ?? '—' }}个</span>
             </div>
         </div>
     </div>
 </template>
 
 <script>
+import { shanghaiTime, yuan } from '@/utils/flightDisplay'
 export default {
     name: 'FlightSummary',
     props: {
@@ -91,27 +95,8 @@ export default {
         }
     },
     methods: {
-        formatTime(timestamp) {
-            if (!timestamp) return '--:--';
-            try {
-                // 尝试创建日期对象
-                const date = new Date(timestamp);
-
-                // 检查日期是否有效
-                if (isNaN(date.getTime())) {
-                    console.warn('无效的时间戳:', timestamp);
-                    return '--:--';
-                }
-
-                // 使用更可靠的方法格式化时间
-                const hours = date.getHours().toString().padStart(2, '0');
-                const minutes = date.getMinutes().toString().padStart(2, '0');
-                return `${hours}:${minutes}`;
-            } catch (e) {
-                console.error('formatTime错误:', e, timestamp);
-                return '--:--';
-            }
-        },
+        yuan,
+        formatTime(timestamp) { return shanghaiTime(timestamp).slice(11) || '--:--' },
         formatDuration(minutes) {
             if (!minutes && minutes !== 0) return '未知';
             try {
@@ -129,84 +114,10 @@ export default {
                 return '未知';
             }
         },
-        formatDate(timestamp) {
-            if (!timestamp) return '未知日期';
-            try {
-                // 尝试创建日期对象
-                const date = new Date(timestamp);
-
-                // 检查日期是否有效
-                if (isNaN(date.getTime())) {
-                    console.warn('无效的日期时间戳:', timestamp);
-                    return '未知日期';
-                }
-
-                // 使用更可靠的方法格式化日期
-                const year = date.getFullYear();
-                const month = date.getMonth() + 1;
-                const day = date.getDate();
-                return `${year}年${month}月${day}日`;
-            } catch (e) {
-                console.error('formatDate错误:', e, timestamp);
-                return '未知日期';
-            }
-        },
-        calculateCabinPrice() {
-            try {
-                // 优先使用API返回的舱位价格
-                if (this.flight && this.flight.cabin_price != null) {
-                    return Number(this.flight.cabin_price);
-                }
-
-                // 尝试获取price字段
-                if (this.flight && (this.flight.price || this.flight.price === 0)) {
-                    const price = this.flight.price;
-                    const discount = this.flight.discount || 1;
-                    const basePrice = Math.round(price * discount);
-
-                    switch (this.cabinClass) {
-                        case 'business':
-                            return Math.round(basePrice * 2.5);
-                        case 'first':
-                            return Math.round(basePrice * 4);
-                        default:
-                            return basePrice;
-                    }
-                }
-
-                // 无法获取价格信息
-                console.warn('无法获取航班价格信息');
-                return 0;
-            } catch (e) {
-                console.error('calculateCabinPrice错误:', e);
-                return 0;
-            }
-        },
+        formatDate(timestamp) { return shanghaiTime(timestamp).slice(0, 10) || '待公布' },
         getAirportName(type) {
-            try {
-                // 如果有airports对象
-                if (this.flight && this.flight.airports && this.flight.airports[type]) {
-                    if (this.flight.airports[type].name) {
-                        return this.flight.airports[type].name;
-                    }
-                    if (this.flight.airports[type].code) {
-                        return this.flight.airports[type].code;
-                    }
-                }
-
-                // 兼容旧版本
-                if (type === 'departure') {
-                    // 尝试多种可能的属性名
-                    const city = this.flight.departure_city || this.flight.departureCity || '出发城市';
-                    return this.flight.departureAirport || `${city}机场`;
-                } else {
-                    const city = this.flight.arrival_city || this.flight.arrivalCity || '到达城市';
-                    return this.flight.arrivalAirport || `${city}机场`;
-                }
-            } catch (e) {
-                console.error('getAirportName错误:', e);
-                return type === 'departure' ? '出发机场' : '到达机场';
-            }
+            const airport = this.flight.airports?.[type]
+            return [airport?.name || airport?.code, airport?.terminal].filter(Boolean).join(' ') || '机场待公布'
         }
     }
 }

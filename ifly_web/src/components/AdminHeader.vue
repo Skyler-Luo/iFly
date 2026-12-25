@@ -8,23 +8,19 @@
         </div>
 
         <div class="right-section">
-            <div class="header-search">
-                <input type="text" placeholder="搜索..." />
-                <i class="fas fa-search"></i>
-            </div>
-
             <div class="header-actions">
                 <div class="action-item notifications" @click="toggleNotifications">
                     <i class="fas fa-bell"></i>
                     <div v-if="unreadNotifications" class="badge">{{ unreadNotifications }}</div>
 
-                    <div class="dropdown-menu notifications-menu" v-show="showNotifications">
+                    <div class="dropdown-menu notifications-menu" v-show="showNotifications" @click.stop>
                         <div class="dropdown-header">
                             <span>通知</span>
                             <button class="mark-all-read" @click.stop="markAllAsRead">全部已读</button>
                         </div>
                         <div class="dropdown-body">
-                            <div v-if="notifications.length === 0" class="empty-state">
+                            <div v-if="failed" class="empty-state"><button @click="loadMessages">重新加载通知</button></div>
+                            <div v-else-if="notifications.length === 0" class="empty-state">
                                 暂无通知
                             </div>
                             <div v-else class="notification-list">
@@ -48,14 +44,14 @@
                 </div>
 
                 <div class="action-item admin-dropdown" @click="toggleUserMenu">
-                    <div class="admin-name">管理员</div>
+                    <div class="admin-name">{{ user?.username }}</div>
                     <i class="fas fa-chevron-down"></i>
 
                     <div class="dropdown-menu user-menu" v-show="showUserMenu">
-                        <router-link to="/admin/profile" class="dropdown-item">
+                        <router-link to="/profile" class="dropdown-item">
                             <i class="fas fa-user"></i> 个人资料
                         </router-link>
-                        <router-link to="/admin/settings" class="dropdown-item">
+                        <router-link v-if="user?.can_manage_settings" to="/admin/settings" class="dropdown-item">
                             <i class="fas fa-cog"></i> 设置
                         </router-link>
                         <div class="dropdown-divider"></div>
@@ -70,6 +66,10 @@
 </template>
 
 <script>
+import api from '@/services/api'
+import tokenManager from '@/utils/tokenManager'
+import { shanghaiTime } from '@/utils/flightDisplay'
+
 export default {
     name: 'AdminHeader',
     props: {
@@ -82,34 +82,10 @@ export default {
         return {
             showNotifications: false,
             showUserMenu: false,
-            notifications: [
-                {
-                    id: 1,
-                    type: 'alert',
-                    message: '系统检测到异常访问，请及时查看',
-                    time: '10分钟前',
-                    read: false
-                },
-                {
-                    id: 2,
-                    type: 'info',
-                    message: '今日有5个新用户注册',
-                    time: '1小时前',
-                    read: false
-                },
-                {
-                    id: 3,
-                    type: 'success',
-                    message: '备份任务已完成',
-                    time: '2小时前',
-                    read: true
-                }
-            ]
-        }
-    },
-    computed: {
-        unreadNotifications() {
-            return this.notifications.filter(n => !n.read).length
+            notifications: [],
+            unreadNotifications: 0,
+            failed: false,
+            user: tokenManager.getUser()
         }
     },
     methods: {
@@ -119,6 +95,7 @@ export default {
         toggleNotifications() {
             this.showNotifications = !this.showNotifications
             if (this.showUserMenu) this.showUserMenu = false
+            if (this.showNotifications) this.loadMessages()
         },
         toggleUserMenu() {
             this.showUserMenu = !this.showUserMenu
@@ -132,57 +109,53 @@ export default {
             }
             return icons[type] || 'fas fa-bell'
         },
-        markAllAsRead() {
-            this.notifications.forEach(notification => {
-                notification.read = true
-            })
+        async loadMessages() {
+            try {
+                const [page, unread] = await Promise.all([
+                    api.userMessages.getMessages({ page_size: 5 }), api.userMessages.getUnreadCount()
+                ])
+                this.notifications = (page.results || page).map(row => ({
+                    id: row.id, message: row.message, read: row.is_read,
+                    time: shanghaiTime(row.created_at), type: row.notif_type
+                }))
+                this.unreadNotifications = unread.count
+                this.failed = false
+            } catch { this.failed = true }
         },
-        readNotification(notification) {
-            notification.read = true
-            // 在实际应用中，这里应该导航到对应的页面或打开详情
-            console.log('查看通知:', notification)
+        async markAllAsRead() {
+            try {
+                await api.userMessages.markAllAsRead()
+                await this.loadMessages()
+            } catch { this.failed = true }
+        },
+        async readNotification(notification) {
+            try {
+                if (!notification.read) await api.userMessages.markAsRead(notification.id)
+                this.viewAllNotifications()
+            } catch { this.failed = true }
         },
         viewAllNotifications() {
-            // 导航到通知页面
-            console.log('查看全部通知')
             this.showNotifications = false
+            this.$router.push({ name: 'notifications' })
         },
         async logout() {
-            // 动态导入依赖
-            const tokenManager = (await import('../utils/tokenManager')).default
-            
-            try {
-                const api = (await import('../services/api')).default
-                await api.accounts.logout()
-            } catch (error) {
-                // 忽略 API 错误，继续清除本地状态
-                console.warn('登出API调用失败，继续清除本地状态:', error)
-            }
-            
-            // 清除本地认证信息
+            try { await api.auth.logout() }
+            catch { this.$message.warning('服务器端退出未确认') }
             tokenManager.clearToken()
-            
-            // 触发登出事件
             window.dispatchEvent(new CustomEvent('user-logout'))
-            
-            // 跳转到首页
             this.$router.push('/')
+        },
+        closeMenus(event) {
+            if (!this.$el.querySelector('.notifications')?.contains(event.target)) this.showNotifications = false
+            if (!this.$el.querySelector('.admin-dropdown')?.contains(event.target)) this.showUserMenu = false
         }
     },
     mounted() {
-        // 点击外部关闭下拉菜单
-        document.addEventListener('click', (e) => {
-            const notificationsArea = document.querySelector('.notifications')
-            const userMenuArea = document.querySelector('.admin-dropdown')
-
-            if (notificationsArea && !notificationsArea.contains(e.target)) {
-                this.showNotifications = false
-            }
-
-            if (userMenuArea && !userMenuArea.contains(e.target)) {
-                this.showUserMenu = false
-            }
-        })
+        this.loadMessages()
+        document.addEventListener('click', this.closeMenus)
+    },
+    beforeUnmount() {
+        document.removeEventListener('click', this.closeMenus)
     }
 }
 </script>

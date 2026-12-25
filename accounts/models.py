@@ -144,3 +144,17 @@ class Passenger(models.Model):
 
     def __str__(self):
         return f"{self.name} ({self.id_card[-4:]})"
+
+
+class LoginSession(models.Model):
+    """每次网页登录独立授权，数据库不保留可直接使用的登录凭据。"""
+
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='login_sessions')
+    digest = models.CharField(max_length=64, unique=True, editable=False)
+    device = models.CharField(max_length=64)
+    created_at = models.DateTimeField(auto_now_add=True)
+    last_seen_at = models.DateTimeField(default=timezone.now)
+    expires_at = models.DateTimeField(db_index=True)
+
+    class Meta:
+        ordering = ['-last_seen_at', '-pk']

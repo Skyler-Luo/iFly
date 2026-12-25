@@ -2,8 +2,30 @@
   <section class="admin-work">
     <header class="heading">
       <h1>航班管理</h1>
-      <el-button type="primary" @click="edit()">添加航班</el-button>
+      <div class="schedule-actions">
+        <el-button @click="importOpen = true">导入排班</el-button>
+        <el-button :loading="downloading" :disabled="!total || loading" @click="download">导出筛选结果</el-button>
+        <el-button type="primary" @click="edit()">添加航班</el-button>
+      </div>
     </header>
+    <el-dialog v-model="importOpen" title="导入航班排班" width="min(560px, 95vw)" :close-on-click-modal="false"
+      :show-close="!importing" :close-on-press-escape="!importing" @closed="resetImport" destroy-on-close>
+      <p class="import-hint">使用 UTF-8 CSV 文件。起降时间可填写 YYYY-MM-DD HH:mm:ss，默认按北京时间处理。</p>
+      <p class="import-hint">航班号和计划起飞时间相同会更新该班次，其他时间将新增班次。修改已有班次的起飞时间请使用单条编辑。可选列留空时保留原值。</p>
+      <el-button link type="primary" @click="template">下载空白模板</el-button>
+      <div class="file-control">
+        <input type="file" accept=".csv,text/csv" aria-label="选择排班 CSV" :disabled="importing" @change="selectFile" />
+      </div>
+      <el-alert v-if="importError" :title="importError" :closable="false" type="error" />
+      <el-alert v-if="preview" :closable="false" type="info" show-icon
+        :title="'将新增 ' + preview.created + ' 班，更新 ' + preview.updated + ' 班，未变更 ' + preview.unchanged + ' 班'" />
+      <template #footer>
+        <el-button :disabled="importing" @click="importOpen = false">取消</el-button>
+        <el-button v-if="!preview" type="primary" :disabled="!file" :loading="importing" @click="upload(true)">校验并预览</el-button>
+        <el-button v-else type="primary" :loading="importing" :disabled="!preview.created && !preview.updated"
+          @click="upload(false)">确认导入</el-button>
+      </template>
+    </el-dialog>
     <div class="tools">
       <el-input v-model.trim="query" clearable placeholder="搜索航班号、航司或城市" prefix-icon="Search" @keyup.enter="search" />
       <el-date-picker v-model="date" type="date" value-format="YYYY-MM-DD" placeholder="起飞日期" />
@@ -45,19 +67,49 @@
         </template>
       </el-table-column>
     </AdminTable>
-    <el-dialog v-model="visible" :title="selected ? '编辑航班' : '添加航班'" width="610px"
+    <el-dialog v-model="visible" :title="selected ? '编辑航班' : '添加航班'" width="min(750px, 95vw)" top="4vh"
       :close-on-click-modal="false" :show-close="!saving" :close-on-press-escape="!saving">
       <el-form class="editor" label-position="top" :disabled="saving" @submit.prevent="save">
         <el-form-item label="航班号"><el-input v-model.trim="form.flight_number" maxlength="10" /></el-form-item>
         <el-form-item label="航空公司"><el-input v-model.trim="form.airline_name" maxlength="50" /></el-form-item>
         <el-form-item label="出发地"><el-input v-model.trim="form.departure_city" maxlength="50" /></el-form-item>
         <el-form-item label="目的地"><el-input v-model.trim="form.arrival_city" maxlength="50" /></el-form-item>
+        <el-form-item label="出发机场"><el-input v-model.trim="form.departure_airport" maxlength="80" placeholder="按实际班次填写，可留空" /></el-form-item>
+        <el-form-item label="到达机场"><el-input v-model.trim="form.arrival_airport" maxlength="80" placeholder="按实际班次填写，可留空" /></el-form-item>
+        <el-form-item label="出发机场三字码 / 航站楼">
+          <div class="airport"><el-input v-model.trim="form.departure_airport_code" maxlength="3" placeholder="三字码" aria-label="出发机场代码" />
+            <el-input v-model.trim="form.departure_terminal" maxlength="16" placeholder="航站楼" aria-label="出发航站楼" /></div>
+        </el-form-item>
+        <el-form-item label="到达机场三字码 / 航站楼">
+          <div class="airport"><el-input v-model.trim="form.arrival_airport_code" maxlength="3" placeholder="三字码" aria-label="到达机场代码" />
+            <el-input v-model.trim="form.arrival_terminal" maxlength="16" placeholder="航站楼" aria-label="到达航站楼" /></div>
+        </el-form-item>
         <el-form-item label="起飞时间（北京时间）">
           <el-date-picker v-model="form.departure_time" type="datetime" format="YYYY-MM-DD HH:mm:ss" value-format="YYYY-MM-DDTHH:mm:ss" />
         </el-form-item>
         <el-form-item label="到达时间（北京时间）">
           <el-date-picker v-model="form.arrival_time" type="datetime" format="YYYY-MM-DD HH:mm:ss" value-format="YYYY-MM-DDTHH:mm:ss" />
         </el-form-item>
+        <el-form-item label="实际起飞（选填，北京时间）">
+          <el-date-picker v-model="form.actual_departure_time" type="datetime" placeholder="按实际记录填写"
+            format="YYYY-MM-DD HH:mm:ss" value-format="YYYY-MM-DDTHH:mm:ss" @change="setDeparted" />
+        </el-form-item>
+        <el-form-item label="实际到达（选填，北京时间）">
+          <el-date-picker v-model="form.actual_arrival_time" type="datetime" placeholder="按实际记录填写"
+            format="YYYY-MM-DD HH:mm:ss" value-format="YYYY-MM-DDTHH:mm:ss" />
+        </el-form-item>
+        <el-form-item label="登机时间（选填，北京时间）">
+          <el-date-picker v-model="form.boarding_time" type="datetime" placeholder="未公布时留空"
+            format="YYYY-MM-DD HH:mm:ss" value-format="YYYY-MM-DDTHH:mm:ss" />
+        </el-form-item>
+        <el-form-item label="登机口（选填）"><el-input v-model.trim="form.gate" maxlength="10" placeholder="未分配时留空" /></el-form-item>
+        <el-form-item label="是否直飞">
+          <el-select v-model="form.direct_flight" clearable :value-on-clear="null" placeholder="未确认">
+            <el-option label="直飞" :value="true" />
+            <el-option label="经停" :value="false" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="航线类型"><el-switch v-model="form.is_international" active-text="国际" inactive-text="国内" /></el-form-item>
         <el-form-item label="飞机型号"><el-input v-model.trim="form.aircraft_type" maxlength="50" /></el-form-item>
         <el-form-item :label="'总座位数' + (selected ? '（已占用 ' + occupied + '）' : '')">
           <el-input-number v-model="form.capacity" :min="Math.max(1, occupied)" :precision="0" controls-position="right" />
@@ -67,6 +119,18 @@
         </el-form-item>
         <el-form-item label="折扣率（0.90 为九折）">
           <el-input-number v-model="form.discount" :min="0.01" :max="1" :step="0.01" :precision="2" controls-position="right" />
+        </el-form-item>
+        <el-form-item label="每排座位数">
+          <el-input-number v-model="form.seats_per_row" :min="1" :max="26" :precision="0" controls-position="right" />
+        </el-form-item>
+        <el-form-item label="行李额度（公斤）">
+          <el-input-number v-model="form.baggage_allowance" :min="0" :precision="0" controls-position="right" />
+        </el-form-item>
+        <el-form-item label="客舱服务" class="wide">
+          <el-checkbox v-model="form.meal_service">餐食</el-checkbox>
+          <el-checkbox v-model="form.wifi">Wi-Fi</el-checkbox>
+          <el-checkbox v-model="form.entertainment">机上娱乐</el-checkbox>
+          <el-checkbox v-model="form.power_outlet">电源插座</el-checkbox>
         </el-form-item>
         <el-form-item label="状态" class="wide">
           <el-radio-group v-model="form.status">
@@ -88,6 +152,7 @@
 import AdminTable from '@/components/AdminTable.vue'
 import api from '@/services/api'
 import { flightStatuses, shanghaiTime, yuan } from '@/utils/flightDisplay'
+import { exportCsv, downloadCsv } from '@/utils/exportCsv'
 import '@/styles/admin.css'
 
 function flightForm(row) {
@@ -96,6 +161,17 @@ function flightForm(row) {
     flight_number: row?.flight_number || '', airline_name: row?.airline_name || '',
     departure_city: row?.departure_city || '', arrival_city: row?.arrival_city || '',
     departure_time: dateTime(row?.departure_time), arrival_time: dateTime(row?.arrival_time),
+    departure_airport: row?.departure_airport || '', arrival_airport: row?.arrival_airport || '',
+    departure_airport_code: row?.departure_airport_code || '', arrival_airport_code: row?.arrival_airport_code || '',
+    departure_terminal: row?.departure_terminal || '', arrival_terminal: row?.arrival_terminal || '',
+    boarding_time: dateTime(row?.boarding_time) || null,
+    actual_departure_time: dateTime(row?.actual_departure_time) || null,
+    actual_arrival_time: dateTime(row?.actual_arrival_time) || null,
+    direct_flight: row?.direct_flight ?? null,
+    gate: row?.gate || '', is_international: row?.is_international ?? false,
+    seats_per_row: row?.seats_per_row || 6, baggage_allowance: row?.baggage_allowance ?? 20,
+    meal_service: row?.meal_service ?? true, wifi: row?.wifi ?? false,
+    entertainment: row?.entertainment ?? false, power_outlet: row?.power_outlet ?? false,
     aircraft_type: row?.aircraft_type || '', capacity: row?.capacity ?? 180,
     price: row ? Number(row.price) : undefined, discount: row ? Number(row.discount) : 1,
     status: row?.status === 'full' ? 'scheduled' : row?.status || 'scheduled'
@@ -106,11 +182,16 @@ export default {
   name: 'AdminFlightsView',
   components: { AdminTable },
   data: () => ({
+    file: null, preview: null, importOpen: false, importing: false, downloading: false, importError: '',
     flights: [], error: '', loading: false, saving: false, selected: null, form: flightForm(),
     query: '', status: '', date: '', visible: false, statuses: flightStatuses,
     total: 0, page: 1, ordering: '', timer: null, requestId: 0
   }),
   computed: {
+    filters() {
+      return { search: this.query, status: this.status, date: this.date || undefined,
+        ordering: this.ordering ? this.ordering + ',id' : undefined }
+    },
     occupied() {
       return this.selected ? this.selected.capacity - this.selected.available_seats : 0
     }
@@ -127,6 +208,47 @@ export default {
   beforeUnmount() { clearTimeout(this.timer) },
   methods: {
     time: shanghaiTime, yuan,
+    template() {
+      exportCsv('航班排班模板', ['flight_number', 'departure_city', 'arrival_city', 'departure_time',
+        'arrival_time', 'price', 'capacity', 'aircraft_type', 'airline_name', 'discount', 'seats_per_row',
+        'baggage_allowance', 'is_international', 'direct_flight', 'meal_service', 'wifi', 'entertainment', 'power_outlet', 'gate',
+        'departure_airport', 'arrival_airport', 'departure_airport_code', 'arrival_airport_code',
+        'departure_terminal', 'arrival_terminal', 'boarding_time', 'status', 'actual_departure_time', 'actual_arrival_time'], [])
+    },
+    resetImport() {
+      this.file = null
+      this.preview = null
+      this.importError = ''
+    },
+    selectFile(event) {
+      this.resetImport()
+      this.file = event.target.files[0]
+    },
+    async upload(preview) {
+      if (!this.file || this.importing) return
+      this.importing = true
+      this.importError = ''
+      try {
+        const result = await api.admin.flights.importSchedule(this.file, preview)
+        if (preview) this.preview = result
+        else {
+          this.importOpen = false
+          this.$message.success('已新增 ' + result.created + ' 班，更新 ' + result.updated + ' 班')
+          await this.load(1)
+        }
+      } catch (e) {
+        this.preview = null
+        this.importError = e.status === 0 && !preview
+          ? '未收到导入结果，请刷新核对后再操作' : e.message || '排班导入失败'
+      } finally { this.importing = false }
+    },
+    async download() {
+      this.downloading = true
+      try {
+        downloadCsv('航班排班', await api.admin.flights.exportSchedule(this.filters))
+      } catch { this.$message.error('航班导出失败，请稍后重试') }
+      finally { this.downloading = false }
+    },
     sort(ordering) {
       this.ordering = ordering
       this.search()
@@ -141,8 +263,7 @@ export default {
       this.error = ''
       try {
         const response = await api.admin.flights.getList({
-          page, page_size: 10, search: this.query, status: this.status, date: this.date || undefined,
-          ordering: this.ordering ? this.ordering + ',id' : undefined
+          page, page_size: 10, ...this.filters
         })
         if (request !== this.requestId) return
         this.flights = response.results
@@ -164,11 +285,19 @@ export default {
       this.form = flightForm(row)
       this.visible = true
     },
+    setDeparted(value) {
+      if (value) this.form.status = 'departed'
+    },
     async save() {
       if (this.saving) return
       const data = { ...this.form }
-      if (Object.keys(data).some(key => key !== 'airline_name' && !data[key])) {
+      const required = ['flight_number', 'departure_city', 'arrival_city', 'departure_time', 'arrival_time',
+        'aircraft_type', 'capacity', 'price', 'discount', 'seats_per_row']
+      if (required.some(key => !data[key]) || data.baggage_allowance == null) {
         return this.$message.warning('请补全航班信息和票价')
+      }
+      if (data.actual_arrival_time && (!data.actual_departure_time || data.actual_arrival_time <= data.actual_departure_time)) {
+        return this.$message.warning('实际到达时间须晚于实际起飞时间')
       }
       if (data.departure_time >= data.arrival_time) return this.$message.warning('到达时间必须晚于起飞时间')
       if (this.selected) {
@@ -205,3 +334,12 @@ export default {
   }
 }
 </script>
+
+<style scoped>
+.airport { display: flex; gap: 8px; min-width: 0; width: 100%; }
+.schedule-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.schedule-actions .el-button { margin: 0; }
+.import-hint { line-height: 1.7; margin-bottom: 10px; }
+.file-control { margin: 16px 0; }
+.file-control input { max-width: 100%; }
+</style>

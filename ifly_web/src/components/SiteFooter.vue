@@ -2,7 +2,7 @@
     <footer class="site-footer">
         <div class="footer-content">
             <div class="footer-section about">
-                <h3>iFly</h3>
+                <h3>{{ site.site_name }}</h3>
                 <p>便捷、快速、安全的在线订票平台，让您的旅程更加轻松愉快。</p>
             </div>
             <div class="footer-section links">
@@ -14,27 +14,26 @@
                     <li><router-link to="/profile">个人中心</router-link></li>
                 </ul>
             </div>
-            <div class="footer-section contact">
+            <div v-if="site.contact_address || site.contact_phone || site.contact_email" class="footer-section contact">
                 <h3>联系我们</h3>
-                <p><i class="el-icon-location"></i> xx市xx区xx路xx号</p>
-                <p><i class="el-icon-phone"></i> xxx-xxx-xxxx</p>
-                <p><i class="el-icon-message"></i> support@ifly.com</p>
+                <p v-if="site.contact_address">{{ site.contact_address }}</p>
+                <p v-if="site.contact_phone"><a :href="'tel:' + site.contact_phone">{{ site.contact_phone }}</a></p>
+                <p v-if="site.contact_email"><a :href="'mailto:' + site.contact_email">{{ site.contact_email }}</a></p>
             </div>
         </div>
         <div class="footer-bottom">
-            <p>&copy; {{ currentYear }} iFly 航空. 保留所有权利</p>
+            <p>{{ site.copyright_text || '© ' + currentYear + ' ' + site.site_name }}</p>
+            <p v-if="site.icp_number">{{ site.icp_number }}</p>
         </div>
     </footer>
 </template>
 
 <script>
+import { site } from '@/services/site'
+
 export default {
     name: 'SiteFooter',
-    computed: {
-        currentYear() {
-            return new Date().getFullYear();
-        }
-    }
+    setup: () => ({ site, currentYear: new Date().getFullYear() })
 }
 </script>
 
@@ -80,6 +79,8 @@ export default {
     height: 2px;
     background-color: #1976d2;
 }
+
+.contact a { color: inherit; overflow-wrap: anywhere; }
 
 .footer-section p {
     line-height: 1.6;

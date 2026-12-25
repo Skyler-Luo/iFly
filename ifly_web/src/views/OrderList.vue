@@ -78,9 +78,9 @@
                             <span class="price-amount">¥{{ order.totalAmount.toFixed(2) }}</span>
                         </div>
                         <div class="order-actions">
-                            <el-button v-if="order.status === 'pending' && (!order.expiresAt || order.remainingTime > 0)" type="primary" size="mini"
+                            <el-button v-if="order.paymentMode === 'demo' && order.status === 'pending' && (!order.expiresAt || order.remainingTime > 0)" type="primary" size="mini"
                                 @click.stop="goToPayment(order.id)">
-                                继续支付
+                                演示支付
                             </el-button>
                             <el-button type="primary" size="mini" @click.stop="goToOrderDetail(order.id)">
                                 查看详情
@@ -136,6 +136,7 @@ export default {
 
             // 构建API查询参数
             const params = {
+                mine: 1,
                 page: this.currentPage,
                 page_size: this.pageSize
             };
@@ -151,26 +152,21 @@ export default {
                 params.end_date = this.formatDate(this.dateRange[1]);
             }
 
-            console.log('开始获取订单列表');
             // 调用API获取订单数据
             api.orders.getList(params)
                 .then(response => {
-                    console.log('API返回数据:', response);
                     // 如果API返回了完整的分页数据
                     if (response && response.results && response.count !== undefined) {
-                        console.log('处理分页数据，共', response.count, '条');
                         this.orders = this.transformOrders(response.results);
                         this.total = response.count;
                     }
                     // 如果API只返回了订单数组
                     else if (Array.isArray(response)) {
-                        console.log('处理数组数据，共', response.length, '条');
                         this.orders = this.transformOrders(response);
                         this.total = response.length;
                     }
                     // 处理其他情况
                     else if (response) {
-                        console.log('处理未知格式数据');
                         const data = Array.isArray(response.data) ? response.data :
                             (response.data && response.data.results) ? response.data.results :
                                 [response];
@@ -207,6 +203,7 @@ export default {
                     completedAt: order.completed_at ? new Date(order.completed_at) : null,
                     totalAmount: parseFloat(order.total_amount || order.total_price || 0),
                     remainingTime: order.remaining_time ?? 0,
+                    paymentMode: order.payment_mode,
                     expiresAt: order.expires_at,
                     passengers: [],
                     tickets: []
@@ -324,11 +321,13 @@ export default {
             this.$router.push('/');
         },
 
-        handleOrderTimeout(order) {
+        async handleOrderTimeout(order) {
             order.remainingTime = 0;
             ElMessage.warning(`订单 ${order.orderNumber} 支付时间已过期`);
-            // 刷新订单列表
-            this.fetchOrders();
+            try {
+                await api.orders.getDetail(order.id);
+                this.fetchOrders();
+            } catch { /* 拦截器已显示请求失败原因 */ }
         }
     }
 };

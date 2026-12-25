@@ -32,7 +32,7 @@
                 </label>
                 <div class="trip-options">
                     <el-select v-model="searchForm.passengerCount" aria-label="乘客人数" size="small">
-                        <el-option v-for="count in 9" :key="count" :label="count + ' 位乘客'" :value="count" />
+                        <el-option v-for="count in site.max_passengers_per_order" :key="count" :label="count + ' 位乘客'" :value="count" />
                     </el-select>
                     <el-select v-model="searchForm.cabinClass" aria-label="舱位" size="small">
                         <el-option label="经济舱" value="economy" />
@@ -52,7 +52,7 @@
                         <el-select 
                             v-model="searchForm.departureCity" 
                             placeholder="选择出发城市" 
-                            filterable
+                            filterable allow-create default-first-option
                             class="city-select"
                         >
                             <el-option 
@@ -78,7 +78,7 @@
                         <el-select 
                             v-model="searchForm.arrivalCity" 
                             placeholder="选择目的城市" 
-                            filterable
+                            filterable allow-create default-first-option
                             class="city-select"
                         >
                             <el-option 
@@ -137,7 +137,11 @@
 
         <!-- 选座值机内容 -->
         <div class="search-content" v-show="activeTab === 'checkin'">
-            <div class="checkin-form">
+            <div v-if="!signedIn" class="checkin-form">
+                <p>请登录订票账户，在「我的机票」直接选座，或在此核对订单信息。</p>
+                <el-button type="primary" @click="$router.push({ name: 'login', query: { redirect: '/?tab=checkin' } })">登录办理值机</el-button>
+            </div>
+            <div v-else class="checkin-form">
                 <div class="checkin-row">
                     <!-- 姓名 -->
                     <div class="field-group checkin-field">
@@ -191,7 +195,7 @@
                     </div>
                     <!-- 手机号码 -->
                     <div class="field-group checkin-field">
-                        <label class="field-label"><span class="required">*</span> 手机号码</label>
+                        <label class="field-label"><span class="required">*</span> 订单联系人手机</label>
                         <div class="field-input phone-input">
                             <span class="phone-prefix">+86</span>
                             <el-input 
@@ -202,15 +206,17 @@
                         </div>
                     </div>
                     <!-- 查询按钮 -->
-                    <button class="search-btn checkin-btn" @click="handleCheckin">
-                        查 询
+                    <button class="search-btn checkin-btn" :disabled="lookingUp" @click="handleCheckin">
+                        {{ lookingUp ? '查询中…' : '查 询' }}
                     </button>
                 </div>
                 <div class="checkin-agreement">
                     <el-checkbox v-model="checkinForm.agreed">阅读并同意</el-checkbox>
-                    <a href="#" class="agreement-link">《选座须知》</a>
-                    <span>及</span>
-                    <a href="#" class="agreement-link">《登机牌办理须知》</a>
+                    <el-button link type="primary" @click="showRules = true">《选座及登机牌办理须知》</el-button>
+                    <el-dialog v-model="showRules" title="选座及登机牌办理须知" width="min(92vw, 480px)" append-to-body>
+                        <p>请使用购票账户核对已付款的有效机票。值机开放后，可在所购舱位的可用座位中选座，起飞前 1 小时停止办理。</p>
+                        <p>提交成功后可在「我的机票」再次查看登机牌。登机口如有变更，请以机场现场信息为准。</p>
+                    </el-dialog>
                 </div>
             </div>
         </div>
@@ -273,7 +279,7 @@
                             <el-select 
                                 v-model="statusForm.departureCity" 
                                 placeholder="选择出发城市" 
-                                filterable
+                                filterable allow-create default-first-option
                                 class="city-select"
                             >
                                 <el-option 
@@ -295,7 +301,7 @@
                             <el-select 
                                 v-model="statusForm.arrivalCity" 
                                 placeholder="选择到达城市" 
-                                filterable
+                                filterable allow-create default-first-option
                                 class="city-select"
                             >
                                 <el-option 
@@ -334,13 +340,19 @@
 
 <script>
 import api from '@/services/api';
+import tokenManager from '@/utils/tokenManager';
+import { site } from '@/services/site';
 import { shanghaiTime } from '@/utils/flightDisplay';
 
 export default {
     name: 'SearchForm',
+    setup: () => ({ site }),
     data() {
         return {
             activeTab: 'search',
+            signedIn: tokenManager.isAuthenticated(),
+            lookingUp: false,
+            showRules: false,
             searchForm: {
                 tripType: 'oneway',
                 departureCity: '上海',
@@ -380,10 +392,18 @@ export default {
             this.searchForm.passengerCount = Number(query.passengers) || 1;
             this.searchForm.cabinClass = query.cabin || 'economy';
         }
-        this.setDefaultCities();
+        if (query.tab === 'checkin') this.activeTab = 'checkin';
         this.fetchCities();
+        window.addEventListener('user-logout', this.clearCheckin);
+    },
+    beforeUnmount() {
+        window.removeEventListener('user-logout', this.clearCheckin);
     },
     methods: {
+        clearCheckin() {
+            this.signedIn = false;
+            this.checkinForm = { passengerName: '', idNumber: '', ticketNumber: '', flightNumber: '', phone: '', agreed: false };
+        },
         swapCities() {
             const temp = this.searchForm.departureCity;
             this.searchForm.departureCity = this.searchForm.arrivalCity;
@@ -392,31 +412,11 @@ export default {
         async fetchCities() {
             try {
                 const response = await api.core.getCities()
-                if (Array.isArray(response)) {
-                    this.cities = response;
-                } else {
-                    this.setDefaultCities();
-                }
-            } catch (error) {
-                console.error('获取城市列表失败', error)
-                this.setDefaultCities();
+                this.cities = Array.isArray(response) ? response : (response.results || [])
+            } catch {
+                // 列表暂不可用时仍可直接输入城市名。
+                this.cities = []
             }
-        },
-        setDefaultCities() {
-            this.cities = [
-                { name: '北京', code: 'BJS' },
-                { name: '上海', code: 'SHA' },
-                { name: '广州', code: 'CAN' },
-                { name: '深圳', code: 'SZX' },
-                { name: '成都', code: 'CTU' },
-                { name: '杭州', code: 'HGH' },
-                { name: '西安', code: 'XIY' },
-                { name: '重庆', code: 'CKG' },
-                { name: '南京', code: 'NKG' },
-                { name: '武汉', code: 'WUH' },
-                { name: '厦门', code: 'XMN' },
-                { name: '长沙', code: 'CSX' }
-            ];
         },
         disabledDate(time) {
             return this.formatDate(time) < shanghaiTime(new Date()).slice(0, 10);
@@ -426,6 +426,10 @@ export default {
             return this.formatDate(time) < this.formatDate(this.searchForm.departureDate);
         },
         searchFlights() {
+            if (this.searchForm.passengerCount > site.max_passengers_per_order) {
+                this.$message.warning('每单最多预订 ' + site.max_passengers_per_order + ' 位乘客，请调整人数');
+                return;
+            }
             if (!this.searchForm.departureCity) {
                 this.$message.error('请选择出发城市');
                 return;
@@ -476,9 +480,9 @@ export default {
             if (route && route.from && route.to) {
                 this.searchForm.departureCity = route.from;
                 this.searchForm.arrivalCity = route.to;
-                if (!this.searchForm.departureDate) {
-                    this.searchForm.departureDate = new Date();
-                }
+                this.activeTab = 'search';
+                if (route.date) this.searchForm.departureDate = route.date;
+                if (route.cabin) this.searchForm.cabinClass = route.cabin;
                 this.$message.success(`已选择航线: ${route.from} → ${route.to}`);
             }
         },
@@ -488,7 +492,8 @@ export default {
             return '';
         },
         // 选座值机
-        handleCheckin() {
+        async handleCheckin() {
+            if (this.lookingUp) return;
             if (!this.checkinForm.passengerName) {
                 this.$message.error('请输入乘客姓名');
                 return;
@@ -513,17 +518,26 @@ export default {
                 this.$message.warning('请先阅读并同意相关须知');
                 return;
             }
-            // 跳转到值机选座页面
-            this.$router.push({
-                path: '/checkin',
-                query: {
-                    name: this.checkinForm.passengerName,
-                    idNumber: this.checkinForm.idNumber,
-                    ticketNo: this.checkinForm.ticketNumber,
-                    flightNo: this.checkinForm.flightNumber,
-                    phone: this.checkinForm.phone
-                }
-            });
+            this.lookingUp = true;
+            try {
+                const form = this.checkinForm;
+                const result = await api.tickets.searchForCheckin({
+                    ticket_number: form.ticketNumber.trim(),
+                    id_number: form.idNumber.trim(),
+                    passenger_name: form.passengerName.trim(),
+                    flight_number: form.flightNumber.trim(),
+                    phone: form.phone.trim()
+                });
+                await this.$router.push({
+                    name: 'checkin',
+                    params: { ticketId: result.ticket_id },
+                    query: result.checked_in ? { boarding: '1' } : {}
+                });
+            } catch {
+                // API 拦截器显示核对失败原因，保留表单以便更正。
+            } finally {
+                this.lookingUp = false;
+            }
         },
         // 航班动态查询
         queryFlightStatus() {

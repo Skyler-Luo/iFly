@@ -8,6 +8,7 @@
                 <el-option label="已支付" value="PAID" />
                 <el-option label="已完成" value="COMPLETED" />
                 <el-option label="已取消" value="CANCELLED" />
+                <el-option label="已退款" value="REFUNDED" />
             </el-select>
         </div>
 
@@ -80,9 +81,9 @@
                     </div>
 
                     <div class="actions">
-                        <el-button v-if="order.status === 'PENDING'" type="primary" size="small"
+                        <el-button v-if="order.canPay" type="primary" size="small"
                             @click="goToPayment(order.id)">
-                            去支付
+                            演示支付
                         </el-button>
 
                         <el-button type="primary" size="small" @click="viewOrderDetail(order.id)" plain>
@@ -126,6 +127,7 @@ import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { ArrowRight, User } from '@element-plus/icons-vue'
 import api from '@/services/api'
+import { shanghaiTime } from '@/utils/flightDisplay'
 
 export default {
     name: 'OrderHistoryTab',
@@ -151,6 +153,7 @@ export default {
 
             try {
                 const params = {
+                    mine: 1,
                     page: currentPage.value,
                     page_size: pageSize.value
                 }
@@ -163,29 +166,18 @@ export default {
                 
                 // 转换后端数据格式为前端展示格式
                 orders.value = (response.results || []).map(order => {
-                    // 获取第一张机票的航班信息
-                    const firstTicket = order.tickets && order.tickets[0]
-                    const flight = firstTicket?.flight || {}
-                    
+                    const tickets = order.tickets || []
+                    const current = tickets.find(t => ['valid', 'used'].includes(t.status)) || tickets[0]
                     return {
                         id: order.id,
                         order_number: order.order_number,
                         created_at: order.created_at,
-                        status: order.status?.toUpperCase() || 'PENDING',
-                        total_amount: parseFloat(order.total_price) || 0,
-                        flight_info: {
-                            departure_city: flight.departure_city || '',
-                            departure_airport: flight.departure_airport || '',
-                            departure_time: flight.departure_time || '',
-                            arrival_city: flight.arrival_city || '',
-                            arrival_airport: flight.arrival_airport || '',
-                            arrival_time: flight.arrival_time || '',
-                            airline: flight.airline || '',
-                            flight_number: flight.flight_number || ''
-                        },
-                        passengers: (order.tickets || []).map(ticket => ({
-                            name: ticket.passenger_name
-                        }))
+                        status: order.status?.toUpperCase(),
+                        canPay: order.status === 'pending' && order.payment_mode === 'demo' &&
+                            (!order.expires_at || order.remaining_time > 0),
+                        total_amount: Number(order.total_price),
+                        flight_info: current?.flight_info || {},
+                        passengers: order.passengers || []
                     }
                 })
                 
@@ -198,31 +190,9 @@ export default {
             }
         }
 
-        // 格式化日期
-        const formatDate = (dateString, format = 'YYYY-MM-DD HH:mm') => {
-            if (!dateString) return ''
-            const date = new Date(dateString)
-            const year = date.getFullYear()
-            const month = String(date.getMonth() + 1).padStart(2, '0')
-            const day = String(date.getDate()).padStart(2, '0')
-            const hours = String(date.getHours()).padStart(2, '0')
-            const minutes = String(date.getMinutes()).padStart(2, '0')
-
-            if (format === 'YYYY-MM-DD') {
-                return `${year}-${month}-${day}`
-            }
-
-            return `${year}-${month}-${day} ${hours}:${minutes}`
-        }
-
-        // 格式化时间
-        const formatTime = (dateString) => {
-            if (!dateString) return ''
-            const date = new Date(dateString)
-            const hours = String(date.getHours()).padStart(2, '0')
-            const minutes = String(date.getMinutes()).padStart(2, '0')
-            return `${hours}:${minutes}`
-        }
+        const formatDate = (value, format) => format === 'YYYY-MM-DD'
+            ? shanghaiTime(value).slice(0, 10) : shanghaiTime(value)
+        const formatTime = value => shanghaiTime(value).slice(11)
 
         // 获取状态显示文本
         const getStatusText = (status) => {
@@ -231,7 +201,7 @@ export default {
                 'PAID': '已支付',
                 'COMPLETED': '已完成',
                 'CANCELLED': '已取消',
-                'CANCELED': '已取消'
+                'CANCELED': '已取消', 'REFUNDED': '已退款'
             }
             return statusMap[status] || status
         }

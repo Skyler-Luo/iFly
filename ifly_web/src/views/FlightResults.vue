@@ -173,9 +173,9 @@ export default {
 
               departureCity: flight.departure_city || flight.departureCity,
               arrivalCity: flight.arrival_city || flight.arrivalCity,
-              departureAirport: flight.departure_airport || flight.departureAirport,
+              departureAirport: [flight.departure_airport || flight.departure_airport_code, flight.departure_terminal].filter(Boolean).join(' '),
               departureAirportCode: flight.departure_airport_code || flight.departureAirportCode,
-              arrivalAirport: flight.arrival_airport || flight.arrivalAirport,
+              arrivalAirport: [flight.arrival_airport || flight.arrival_airport_code, flight.arrival_terminal].filter(Boolean).join(' '),
               arrivalAirportCode: flight.arrival_airport_code || flight.arrivalAirportCode,
               departureTime: departureTime,
               arrivalTime: arrivalTime,
@@ -193,7 +193,7 @@ export default {
               firstAvailable: flight.first_available ?? flight.firstAvailable ?? (flight.cabin_fares?.first != null),
               selectedClass: searchData.value.cabinClass,
               showDetails: false,
-              directFlight: flight.direct_flight ?? flight.directFlight ?? true,
+              directFlight: flight.direct_flight,
               wifi: flight.wifi ?? false,
               powerOutlet: flight.power_outlet ?? flight.powerOutlet ?? false,
               entertainment: flight.entertainment ?? false
@@ -248,7 +248,7 @@ export default {
 
     const formatTime = (date) => {
       if (!date) return ''
-      return date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+      return shanghaiTime(date).slice(11)
     }
 
     const formatDuration = (minutes) => {
@@ -266,7 +266,8 @@ export default {
 
       filteredFlights.value = flights.value.filter(flight => {
         // 按起飞时间筛选
-        const departureHour = flight.departureTime.getHours()
+        const localTime = shanghaiTime(flight.departureTime)
+        const departureHour = Number(localTime.slice(11, 13)) + Number(localTime.slice(14, 16)) / 60
         const isTimeInRange = departureHour >= departureTimeRange[0] && departureHour <= departureTimeRange[1]
 
         // 按价格筛选
@@ -277,10 +278,10 @@ export default {
         const isAirlineSelected = airlines.includes(flight.airlineName)
 
         // 直飞筛选
-        const isDirectMatch = !directOnly || flight.directFlight
+        const isDirectMatch = !directOnly || flight.directFlight === true
 
         // 特价筛选
-        const isDiscountMatch = !hasDiscount || flight.discount < 0.9
+        const isDiscountMatch = !hasDiscount || flight.discount < 1
 
         return isTimeInRange && isPriceInRange && isAirlineSelected && isDirectMatch && isDiscountMatch
       })

@@ -5,6 +5,10 @@
             <el-select v-model="ticketStatus" placeholder="机票状态" style="width: 150px" @change="handleFilterChange">
                 <el-option label="全部机票" value="" />
                 <el-option label="未使用" value="UNUSED" />
+                <el-option label="待支付" value="PENDING" />
+                <el-option label="已改签" value="RESCHEDULED" />
+                <el-option label="已取消" value="CANCELED" />
+                <el-option label="航班取消" value="FLIGHT_CANCELED" />
                 <el-option label="已使用" value="USED" />
                 <el-option label="已退票" value="REFUNDED" />
                 <el-option label="已过期" value="EXPIRED" />
@@ -81,11 +85,6 @@
                     </div>
                 </div>
 
-                <div class="barcode-section">
-                    <img :src="ticket.barcode_url || defaultBarcodeUrl"
-                        class="barcode-image" />
-                </div>
-
                 <div class="ticket-footer">
                     <div class="flight-status" v-if="ticket.frontend_status === 'UNUSED'">
                         <div class="countdown" v-if="getFlightCountdown(ticket.flight_info.departure_time)">
@@ -94,12 +93,13 @@
                     </div>
 
                     <div class="actions">
-                        <el-button v-if="ticket.frontend_status === 'UNUSED' && canCheckin(ticket.flight_info.departure_time)"
-                            type="primary" size="small" @click="goToCheckin(ticket.id)">
+                        <el-button v-if="ticket.checked_in && ticket.frontend_status === 'UNUSED'"
+                            type="success" size="small" @click="goToCheckin(ticket.id, true)">查看登机牌</el-button>
+                        <el-button v-else-if="canCheckin(ticket)" type="primary" size="small" @click="goToCheckin(ticket.id)">
                             在线值机
                         </el-button>
 
-                        <el-button v-if="ticket.frontend_status === 'UNUSED'" type="danger" size="small"
+                        <el-button v-if="['UNUSED', 'FLIGHT_CANCELED'].includes(ticket.frontend_status) && !ticket.checked_in && ticket.payment_mode === 'demo'" type="danger" size="small"
                             @click="handleRefund(ticket)" plain>
                             申请退票
                         </el-button>
@@ -130,7 +130,10 @@
                     航线: {{ currentTicket?.flight_info?.departure_city || '' }} - {{
                         currentTicket?.flight_info?.arrival_city || '' }}
                 </p>
-                <p class="refund-warning">注意: 退票可能会收取手续费，具体以航空公司规定为准。</p>
+                <p class="refund-warning" v-if="currentTicket">
+                    手续费 ¥{{ Number(currentTicket.refund_fee).toFixed(2) }}，
+                    演示退款 ¥{{ (Number(currentTicket.price) - Number(currentTicket.refund_fee)).toFixed(2) }}，不发生真实转账。
+                </p>
             </div>
             <template #footer>
                 <span class="dialog-footer">
@@ -150,6 +153,7 @@ import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { ArrowRight } from '@element-plus/icons-vue'
 import api from '@/services/api'
+import { shanghaiTime } from '@/utils/flightDisplay'
 
 export default {
     name: 'TicketListTab',
@@ -168,13 +172,12 @@ export default {
         const refundDialogVisible = ref(false)
         const currentTicket = ref(null)
         const updateInterval = ref(null)
-        const defaultBarcodeUrl = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAASwAAABkCAYAAAA8AQ3AAAAACXBIWXMAAA7EAAAOxAGVKw4bAAABYklEQVR4nO3VMQ0AMAzAsJU/6YHoMS2yEeTJ7O4AEzj+AcAisIBMYAGZwAIygQVkAgvIBBaQCSwgE1hAJrCATGABmcACMoEFZAILyAQWkAksIBNYQCawgExgAZnAAjKBBWQCC8gEFpAJLCATWEAmsIBMYAGZwAIygQVkAgvIBBaQCSwgE1hAJrCATGABmcACMoEFZAILyAQWkAksIBNYQCawgExgAZnAAjKBBWQCC8gEFpAJLCATWEAmsIBMYAGZwAIygQVkAgvIBBaQCSwgE1hAJrCATGABmcACMoEFZAILyAQWkAksIBNYQCawgExgAZnAAjKBBWQCC8gEFpAJLCATWEAmsIBMYAGZwAIygQVkAgvIBBaQCSwgE1hAJrCATGABmcACMoEFZAILyAQWkAksIBNYQCawgExgAZnAAjKBBWQCC8gEFpAJLCATWEAmsIBMYAGZwAIygQVkAgvIBBaQCSzg8gCHzQN3JA6KqQAAAABJRU5ErkJggg=='
-
         // 获取机票列表
         const fetchTickets = async () => {
             loading.value = true
             try {
                 const params = {
+                    mine: 1,
                     page: currentPage.value,
                     page_size: pageSize.value
                 }
@@ -205,36 +208,15 @@ export default {
             }
         }
 
-        // 格式化日期
-        const formatDate = (dateString, format = 'YYYY-MM-DD HH:mm') => {
-            if (!dateString) return ''
-            const date = new Date(dateString)
-            const year = date.getFullYear()
-            const month = String(date.getMonth() + 1).padStart(2, '0')
-            const day = String(date.getDate()).padStart(2, '0')
-            const hours = String(date.getHours()).padStart(2, '0')
-            const minutes = String(date.getMinutes()).padStart(2, '0')
-
-            if (format === 'YYYY-MM-DD') {
-                return `${year}-${month}-${day}`
-            }
-
-            return `${year}-${month}-${day} ${hours}:${minutes}`
-        }
-
-        // 格式化时间
-        const formatTime = (dateString) => {
-            if (!dateString) return ''
-            const date = new Date(dateString)
-            const hours = String(date.getHours()).padStart(2, '0')
-            const minutes = String(date.getMinutes()).padStart(2, '0')
-            return `${hours}:${minutes}`
-        }
+        const formatDate = (value, format) => format === 'YYYY-MM-DD'
+            ? shanghaiTime(value).slice(0, 10) : shanghaiTime(value)
+        const formatTime = value => shanghaiTime(value).slice(11)
 
         // 获取状态显示文本
         const getStatusText = (status) => {
             const statusMap = {
-                'UNUSED': '未使用',
+                'UNUSED': '未使用', 'PENDING': '待支付', 'RESCHEDULED': '已改签',
+                'CANCELED': '已取消', 'FLIGHT_CANCELED': '航班取消',
                 'USED': '已使用',
                 'REFUNDED': '已退票',
                 'EXPIRED': '已过期'
@@ -276,18 +258,10 @@ export default {
         }
 
         // 判断是否可以在线值机
-        const canCheckin = (departureTime) => {
-            if (!departureTime) return false
-
-            const departure = new Date(departureTime)
-            const now = new Date()
-            const diffTime = departure - now
-
-            // 起飞前24小时到起飞前2小时可以值机
-            const hours24 = 24 * 60 * 60 * 1000
-            const hours2 = 2 * 60 * 60 * 1000
-
-            return diffTime > hours2 && diffTime < hours24
+        const canCheckin = ticket => {
+            const now = Date.now()
+            return ticket.frontend_status === 'UNUSED' && !ticket.checked_in && ticket.checkin_open_time &&
+                now >= new Date(ticket.checkin_open_time) && new Date(ticket.departure_time) - now > 3600000
         }
 
         // 处理页码变化
@@ -315,8 +289,8 @@ export default {
         }
 
         // 前往值机页面
-        const goToCheckin = (ticketId) => {
-            router.push(`/checkin/${ticketId}`)
+        const goToCheckin = (ticketId, boarding = false) => {
+            router.push({ name: 'checkin', params: { ticketId }, query: boarding ? { boarding: '1' } : {} })
         }
 
         // 处理退票
@@ -327,12 +301,12 @@ export default {
 
         // 确认退票
         const confirmRefund = async () => {
-            if (!currentTicket.value || !currentTicket.value.id) return
+            if (refunding.value || !currentTicket.value?.id) return
 
             refunding.value = true
             try {
                 await api.tickets.refund(currentTicket.value.id)
-                ElMessage.success('退票申请已提交，请等待处理')
+                ElMessage.success('已完成演示退票，请在订单详情查看金额')
                 refundDialogVisible.value = false
                 // 重新获取机票列表
                 fetchTickets()
@@ -372,7 +346,6 @@ export default {
             refundDialogVisible,
             refunding,
             currentTicket,
-            defaultBarcodeUrl,
             formatDate,
             formatTime,
             getStatusText,
@@ -491,19 +464,6 @@ export default {
 .detail-label {
     color: #909399;
     margin-right: 5px;
-}
-
-.barcode-section {
-    text-align: center;
-    margin-bottom: 15px;
-    padding: 10px 0;
-    border-top: 1px dashed #dcdfe6;
-    border-bottom: 1px dashed #dcdfe6;
-}
-
-.barcode-image {
-    max-width: 100%;
-    height: auto;
 }
 
 .ticket-footer {

@@ -20,7 +20,7 @@
         <div class="flight-info">
           <div class="route">
             <span class="city">{{ ticket.departure_city }}</span>
-            <span class="code">{{ getCityCode(ticket.departure_city) }}</span>
+            <span class="code">{{ ticket.departure_airport || ticket.departure_city_code || '机场待公布' }}</span>
             <span class="time">{{ formatTime(ticket.departure_time) }}</span>
           </div>
           <div class="arrow">
@@ -29,7 +29,7 @@
           </div>
           <div class="route">
             <span class="city">{{ ticket.arrival_city }}</span>
-            <span class="code">{{ getCityCode(ticket.arrival_city) }}</span>
+            <span class="code">{{ ticket.arrival_airport || ticket.arrival_city_code || '机场待公布' }}</span>
             <span class="time">{{ formatTime(ticket.arrival_time) }}</span>
           </div>
         </div>
@@ -90,19 +90,19 @@
 
         <div class="boarding-pass">
           <div class="pass-header">
-            <span class="airline">iFly航空</span>
+            <span class="airline">{{ boardingPass.airline_name || boardingPass.flight_number }}</span>
             <span class="title">BOARDING PASS</span>
           </div>
           
           <div class="pass-route">
             <div class="from">
-              <span class="code">{{ getCityCode(boardingPass.departure_city) }}</span>
-              <span class="name">{{ boardingPass.departure_city }}</span>
+              <span class="code">{{ boardingPass.departure_city_code || boardingPass.departure_city }}</span>
+              <span class="name">{{ boardingPass.departure_airport || '机场待公布' }}</span>
             </div>
             <el-icon class="arrow"><Right /></el-icon>
             <div class="to">
-              <span class="code">{{ getCityCode(boardingPass.arrival_city) }}</span>
-              <span class="name">{{ boardingPass.arrival_city }}</span>
+              <span class="code">{{ boardingPass.arrival_city_code || boardingPass.arrival_city }}</span>
+              <span class="name">{{ boardingPass.arrival_airport || '机场待公布' }}</span>
             </div>
           </div>
 
@@ -132,13 +132,13 @@
               </div>
               <div class="field">
                 <span class="label">BOARDING</span>
-                <span class="value">{{ formatTime(boardingPass.boarding_time) }}</span>
+                <span class="value">{{ boardingPass.boarding_time ? formatTime(boardingPass.boarding_time) : '待公布' }}</span>
               </div>
             </div>
           </div>
 
           <div class="pass-footer">
-            <div class="barcode"></div>
+            <div>系统值机记录 · 登机牌编号</div>
             <span class="number">{{ boardingPass.boarding_pass_number }}</span>
           </div>
         </div>
@@ -155,6 +155,7 @@
 <script>
 import { CircleCheck, CircleClose, Download, Loading, Right } from '@element-plus/icons-vue'
 import api from '@/services/api'
+import { shanghaiTime } from '@/utils/flightDisplay'
 import CheckinSeatMap from '@/components/CheckinSeatMap.vue'
 
 export default {
@@ -185,40 +186,9 @@ export default {
         this.currentTicketId = ticketId
         if (query.boarding === '1') await this.loadBoardingPass(ticketId)
         else await this.loadCheckinInfo(ticketId)
-      } else if (query.ticketNo && query.idNumber) {
-        // 通过票号和证件号搜索（从首页搜索跳转）
-        await this.searchTicket(query)
       } else {
         this.isLoading = false
         this.error = '未找到机票信息，请检查输入的票号和证件号'
-      }
-    },
-
-    async searchTicket(query) {
-      try {
-        this.isLoading = true
-        this.error = null
-        
-        const response = await api.tickets.searchForCheckin({
-          ticket_number: query.ticketNo,
-          id_number: query.idNumber,
-          passenger_name: query.name || undefined,
-          flight_number: query.flightNo || undefined
-        })
-        
-        // 搜索成功，获取 ticketId 并加载值机信息
-        this.currentTicketId = response.ticket_id
-        
-        if (response.checked_in) {
-          // 已值机，加载登机牌
-          await this.loadBoardingPass(response.ticket_id)
-        } else {
-          // 未值机，加载值机信息
-          await this.loadCheckinInfo(response.ticket_id)
-        }
-      } catch (err) {
-        this.isLoading = false
-        this.error = err.data?.detail || err.message || '搜索机票失败，请检查票号和证件号'
       }
     },
 
@@ -227,20 +197,7 @@ export default {
         this.isLoading = true
         this.error = null
         const response = await api.tickets.getCheckinInfo(ticketId)
-        this.ticket = {
-          ticket_id: response.ticket_id,
-          ticket_number: response.ticket_number,
-          passenger_name: response.passenger_name,
-          flight_id: response.flight_id,
-          flight_number: response.flight_number,
-          departure_city: response.departure_city,
-          arrival_city: response.arrival_city,
-          departure_time: response.departure_time,
-          arrival_time: response.arrival_time,
-          current_seat: response.current_seat,
-          cabin_class: response.cabin_class,
-          checked_in: response.checked_in
-        }
+        this.ticket = response
         this.selectedSeat = response.current_seat
       } catch (err) {
         if (err.data?.checked_in) {
@@ -306,20 +263,10 @@ export default {
       } else this.$router.push('/orders')
     },
 
-    formatTime(dateStr) {
-      if (!dateStr) return '--:--'
-      return new Date(dateStr).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
-    },
-    formatDate(dateStr) {
-      if (!dateStr) return ''
-      return new Date(dateStr).toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit' })
-    },
+    formatTime(dateStr) { return shanghaiTime(dateStr).slice(11) || '--:--' },
+    formatDate(dateStr) { return shanghaiTime(dateStr).slice(0, 10) },
     getCabinLabel(c) {
       return { economy: '经济舱', business: '商务舱', first: '头等舱' }[c] || c
-    },
-    getCityCode(city) {
-      const codes = { 北京: 'PEK', 上海: 'SHA', 广州: 'CAN', 深圳: 'SZX', 成都: 'CTU', 杭州: 'HGH', 武汉: 'WUH', 西安: 'XIY', 重庆: 'CKG', 南京: 'NKG' }
-      return codes[city] || city?.substring(0, 3).toUpperCase() || 'XXX'
     }
   }
 }
@@ -561,13 +508,7 @@ export default {
   border-top: 1px dashed #e4e7ed;
   text-align: center;
 }
-.pass-footer .barcode {
-  height: 32px;
-  background: repeating-linear-gradient(90deg, #303133 0 2px, transparent 2px 4px);
-  max-width: 180px;
-  margin: 0 auto 6px;
-}
-.pass-footer .number { font-size: 10px; color: #909399; font-family: monospace; }
+.pass-footer .number { font-size: 16px; color: #24395a; font-family: monospace; }
 
 /* 响应式 */
 @media (max-width: 768px) {

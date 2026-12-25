@@ -6,7 +6,8 @@ const formatter = new Intl.DateTimeFormat('sv-SE', {
 })
 
 export function shanghaiTime(value) {
-  return value ? formatter.format(new Date(value)) : ''
+  const date = value ? new Date(value) : null
+  return date && Number.isFinite(date.getTime()) ? formatter.format(date) : ''
 }
 
 export const flightStatuses = {

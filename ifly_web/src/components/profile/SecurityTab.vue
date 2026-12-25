@@ -58,16 +58,43 @@
         <strong>{{ maskedEmail }}</strong>
       </div>
       <p v-else>可在个人信息页重新加载联系信息。</p>
-      <p class="hint">联系方式用于个人资料展示。手机和邮箱验证码绑定、登录设备管理及自助注销暂未开放。</p>
+      <p class="hint">联系方式用于个人资料展示。手机和邮箱尚未接入验证码服务。</p>
+    </el-card>
+    <el-card class="security-card" v-loading="busy">
+      <template #header>
+        <div class="session-header">
+          <h3>网页登录记录</h3>
+          <div>
+            <el-button link type="primary" @click="loadSessions">刷新</el-button>
+            <el-button plain type="danger" size="small" @click="revoke()">退出其他登录</el-button>
+          </div>
+        </div>
+      </template>
+      <el-alert v-if="sessionError" type="error" :closable="false" title="无法加载登录记录，请重新刷新。" />
+      <template v-else>
+        <el-alert v-if="legacy" type="info" :closable="false"
+          title="当前使用旧版共享凭据，使用同一凭据的设备无法区分。请退出后重新登录。" />
+        <div class="session" v-for="row in sessions" :key="row.id">
+          <div>
+            <strong>{{ row.device }}</strong>
+            <el-tag v-if="row.current" size="small" type="success">当前登录</el-tag>
+            <p>登录 {{ time(row.created_at) }} · 最近活动 {{ time(row.last_seen_at) }}</p>
+            <p>到期 {{ time(row.expires_at) }}</p>
+          </div>
+          <el-button v-if="!row.current" link type="danger" @click="revoke(row)">退出</el-button>
+        </div>
+        <p class="hint">仅列出尚未到期的网页登录，时间为北京时间。设备名称由浏览器提供，同一设备可有多条记录。</p>
+      </template>
     </el-card>
   </div>
 </template>
 
 <script>
-import { reactive, ref, computed } from 'vue'
+import { reactive, ref, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { useStore } from 'vuex'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { shanghaiTime } from '@/utils/flightDisplay'
 import api from '@/services/api'
 
 export default {
@@ -77,6 +104,46 @@ export default {
   setup(props) {
     const router = useRouter()
     const store = useStore()
+    const sessions = ref([])
+    const legacy = ref(false)
+    const sessionError = ref(false)
+    const busy = ref(false)
+
+    async function loadSessions() {
+      busy.value = true
+      try {
+        const data = await api.auth.sessions()
+        sessions.value = data.sessions
+        legacy.value = data.legacy
+        sessionError.value = false
+      } catch {
+        sessionError.value = true
+      } finally {
+        busy.value = false
+      }
+    }
+    onMounted(loadSessions)
+
+    async function revoke(row) {
+      if (busy.value) return
+      const question = row ? '退出 ' + row.device + ' 在 ' + shanghaiTime(row.created_at) + ' 的登录？'
+        : '保留当前登录，退出其他网页登录？' + (legacy.value ? '旧版共享凭据仍可用。' : '旧版共享凭据也会失效。')
+      const confirmed = await ElMessageBox.confirm(question, '退出登录', {
+        type: 'warning', confirmButtonText: '确认退出', cancelButtonText: '取消'
+      }).catch(() => false)
+      if (!confirmed) return
+      busy.value = true
+      try {
+        if (row) await api.auth.revokeSession(row.id)
+        else await api.auth.revokeOthers()
+        ElMessage.success('已退出所选登录')
+      } catch {
+        // 拦截器显示具体原因，刷新以呈现当前状态。
+      } finally {
+        await loadSessions()
+      }
+    }
+
     const submitting = ref(false)
     const passwordFormRef = ref(null)
     const passwordForm = reactive({ old_password: '', new_password: '', new_password2: '' })
@@ -130,6 +197,7 @@ export default {
       }
     }
     return {
+      sessions, legacy, busy, sessionError, loadSessions, revoke, time: shanghaiTime,
       submitting, passwordFormRef, passwordForm, passwordRules, maskedPhone, maskedEmail,
       changePassword, resetPasswordForm
     }
@@ -139,6 +207,10 @@ export default {
 
 <style scoped>
 .security-tab { display: grid; gap: 20px; }
+.session-header, .session { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+.session { padding: 12px 0; border-bottom: 1px solid #e7edf4; color: #233f5c; font-size: 14px; }
+.session .el-tag { margin-left: 10px; }
+.session p { margin: 5px 0 0; color: #52647b; font-size: 13px; }
 .security-card h3 { margin: 0; font-size: 17px; color: #193952; }
 .security-card :deep(.el-form) { max-width: 580px; }
 .contacts {

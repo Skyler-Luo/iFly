@@ -1,5 +1,6 @@
 import random
 from django.core.management.base import BaseCommand
+from core.demo import require_demo_database
 from flight.models import Flight
 from booking.models import Ticket, Order
 from accounts.models import User
@@ -14,6 +15,7 @@ class Command(BaseCommand):
         parser.add_argument('--occupation_rate', type=float, default=0.4, help='座位占用率，默认40%')
 
     def handle(self, *args, **options):
+        require_demo_database()
         flight_id = options.get('flight_id')
         occupation_rate = options.get('occupation_rate')
         

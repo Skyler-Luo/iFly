@@ -3,71 +3,19 @@
     <div class="page-header">
       <h1>数据可视化中心</h1>
       <div class="date-filter">
-        <el-date-picker
-          v-model="dateRange"
-          type="daterange"
-          range-separator="至"
-          start-placeholder="开始日期"
-          end-placeholder="结束日期"
-          @change="handleDateChange"
-        />
+        <el-date-picker v-model="dateRange" type="daterange" value-format="YYYY-MM-DD"
+          range-separator="至" start-placeholder="开始日期" end-placeholder="结束日期"
+          :clearable="false" @change="fetchData" />
+        <el-button :loading="loading" @click="fetchData">刷新</el-button>
       </div>
     </div>
-
-    <!-- 调试信息开关 -->
-    <div class="debug-toggle">
-      <el-button type="primary" size="small" @click="showDebug = !showDebug">
-        {{ showDebug ? '隐藏调试信息' : '显示调试信息' }}
-      </el-button>
-    </div>
-
-    <!-- 调试信息区域 -->
-    <div v-if="showDebug" class="debug-info">
-      <h3>调试信息</h3>
-      <div class="debug-section">
-        <h4>API响应状态</h4>
-        <p>加载状态: {{ loading ? '加载中' : '已完成' }}</p>
-        <p>错误信息: {{ error || '无' }}</p>
-      </div>
-      <div class="debug-section">
-        <h4>销售数据</h4>
-        <p>日期数量: {{ salesData.dates.length }}</p>
-        <p>
-          收入数据: {{ salesData.revenue.length > 0 ? '已加载' : '未加载' }}
-        </p>
-        <p>订单数据: {{ salesData.count.length > 0 ? '已加载' : '未加载' }}</p>
-      </div>
-      <div class="debug-section">
-        <h4>用户数据</h4>
-        <p>年龄分布: {{ userAgeData.length > 0 ? '已加载' : '未加载' }}</p>
-        <p>
-          增长趋势: {{ userGrowthData.dates.length > 0 ? '已加载' : '未加载' }}
-        </p>
-      </div>
-      <div class="debug-section">
-        <h4>航班数据</h4>
-        <p>载客率: {{ flightLoadData.length > 0 ? '已加载' : '未加载' }}</p>
-        <p>
-          路线图:
-          {{
-            Object.keys(routeMapData.cities).length > 0 ? '已加载' : '未加载'
-          }}
-        </p>
-      </div>
-      <el-button type="primary" size="small" @click="refreshData"
-        >刷新数据</el-button
-      >
-    </div>
-
-    <el-tabs
-      v-model="activeTab"
-      class="visualization-tabs"
-      @tab-click="handleTabChange"
-    >
+    <p class="chart-note">{{ notes[activeTab] }}</p>
+    <el-alert v-if="error" :title="error" :closable="false" type="error" />
+    <el-tabs v-model="activeTab" class="visualization-tabs" v-loading="loading">
       <el-tab-pane label="销售分析" name="sales">
         <div class="chart-container">
           <div class="chart-wrapper large">
-            <h3>销售趋势</h3>
+            <h3>票面收入和订单数</h3>
             <div v-if="!hasSalesData" class="no-data-placeholder">
               <el-empty description="暂无数据" />
             </div>
@@ -97,7 +45,7 @@
       <el-tab-pane label="用户画像" name="users">
         <div class="chart-container">
           <div class="chart-wrapper large">
-            <h3>用户年龄分布</h3>
+            <h3>新增常用乘客年龄分布</h3>
             <div v-if="!hasUserAgeData" class="no-data-placeholder">
               <el-empty description="暂无数据" />
             </div>
@@ -119,7 +67,7 @@
       <el-tab-pane label="航班分析" name="flights">
         <div class="chart-container">
           <div class="chart-wrapper large">
-            <h3>热门航线图</h3>
+            <h3>热门航线班次数</h3>
             <div v-if="!hasRouteMapData" class="no-data-placeholder">
               <el-empty description="暂无数据" />
             </div>
@@ -129,7 +77,7 @@
 
         <div class="chart-container">
           <div class="chart-wrapper large">
-            <h3>航线载客率</h3>
+            <h3>航线占座率</h3>
             <div v-if="!hasFlightLoadData" class="no-data-placeholder">
               <el-empty description="暂无数据" />
             </div>
@@ -143,7 +91,7 @@
 
 <script>
 import { defineComponent } from 'vue'
-import { ElMessage } from 'element-plus'
+import { shanghaiTime } from '@/utils/flightDisplay'
 import VChart from '@/components/charts'
 
 import api from '../services/api'
@@ -156,13 +104,13 @@ export default defineComponent({
   data() {
     return {
       activeTab: 'sales',
-      dateRange: [
-        new Date(new Date().setMonth(new Date().getMonth() - 1)),
-        new Date()
-      ],
-      loading: false,
-      error: null,
-      showDebug: false,
+      dateRange: [Date.now() - 29 * 86400000, Date.now()].map(stamp => shanghaiTime(stamp).slice(0, 10)),
+      loading: false, error: '', request: 0,
+      notes: {
+        sales: '按下单日期统计已付款订单的有效票和已使用票。支付方式按订单计数，票价按机票计数。',
+        users: '按常用乘客添加日期筛选，年龄按今天计算。活跃账号按月统计搜索、访问预订页或成功写入数据的账号。',
+        flights: '按计划起飞日期筛选，排除已取消航班。占座率包含待支付预留，按座位总数加权。'
+      },
 
       // 销售数据
       salesData: {
@@ -227,7 +175,7 @@ export default defineComponent({
     hasFlightLoadData() {
       return (
         this.flightLoadData.length > 0 &&
-        this.flightLoadData.some(item => item.value > 0)
+        this.flightLoadData.some(item => item.value != null)
       )
     },
     hasRouteMapData() {
@@ -496,7 +444,7 @@ export default defineComponent({
     },
 
     flightLoadOption() {
-      // 从真实数据构建载客率图表
+      // 从真实数据构建占座率图表
       const loadData = this.flightLoadData || []
 
       return {
@@ -515,7 +463,7 @@ export default defineComponent({
         },
         xAxis: {
           type: 'value',
-          name: '载客率(%)',
+          name: '占座率(%)',
           max: 100
         },
         yAxis: {
@@ -524,7 +472,7 @@ export default defineComponent({
         },
         series: [
           {
-            name: '载客率',
+            name: '占座率',
             type: 'bar',
             data: loadData.map(item => item.value),
             itemStyle: {
@@ -546,192 +494,61 @@ export default defineComponent({
       }
     }
   },
-  mounted() {
-    this.fetchData()
-  },
+  watch: { activeTab: 'fetchData' },
+  mounted() { this.fetchData() },
   methods: {
-    handleDateChange() {
-      this.fetchData()
-    },
-    handleTabChange() {
-      this.fetchData()
-    },
     async fetchData() {
+      const request = ++this.request
+      const tab = this.activeTab
+      const params = { start_date: this.dateRange[0], end_date: this.dateRange[1] }
+      const analytics = api.admin.analytics
       this.loading = true
-      this.error = null
-
-      try {
-        // 格式化日期
-        const startDate = this.dateRange[0].toISOString().split('T')[0]
-        const endDate = this.dateRange[1].toISOString().split('T')[0]
-
-        /* debug */ console.log(
-          `获取数据，时间段: ${startDate} 至 ${endDate}，当前标签页: ${this.activeTab}`
-        )
-
-        // 根据当前激活的标签页获取相应数据
-        if (this.activeTab === 'sales') {
-          await this.fetchSalesData(startDate, endDate)
-        } else if (this.activeTab === 'users') {
-          await this.fetchUserData(startDate, endDate)
-        } else if (this.activeTab === 'flights') {
-          await this.fetchFlightData(startDate, endDate)
-        }
-      } catch (error) {
-        /* debug */ console.error('获取数据失败:', error)
-        this.error = `加载数据时出错: ${error.message || '未知错误'}`
-
-        if (error.response) {
-          /* debug */ console.error(
-            'API响应错误:',
-            error.response.status,
-            error.response.data
-          )
-          this.error += ` (状态码: ${error.response.status})`
-        }
-
-        ElMessage.error('数据加载失败，请检查控制台获取详细信息')
-      } finally {
-        this.loading = false
-      }
-    },
-    async fetchSalesData(startDate, endDate) {
-      // 获取销售趋势数据
-      const salesTrendResponse = await api.admin.analytics.getSalesTrend({
-        params: { start_date: startDate, end_date: endDate }
-      })
-
-      /* debug */ console.log('销售趋势原始响应:', salesTrendResponse)
-
-      const salesTrendData = salesTrendResponse.data || salesTrendResponse
-
-      if (
-        salesTrendData &&
-        salesTrendData.sales_trend &&
-        salesTrendData.sales_trend.length > 0
-      ) {
-        const salesTrend = salesTrendData.sales_trend
-        this.salesData = {
-          dates: salesTrend.map(item => item.date.substring(5)),
-          revenue: salesTrend.map(item => item.revenue),
-          count: salesTrend.map(item => item.order_count || item.count)
-        }
-      } else {
-        /* debug */ console.warn('未找到销售趋势数据')
+      this.error = ''
+      if (tab === 'sales') {
         this.salesData = { dates: [], revenue: [], count: [] }
+        this.paymentMethods = []
+        this.ticketPriceRanges = []
+      } else if (tab === 'users') {
+        this.userAgeData = []
+        this.userGrowthData = { dates: [], newUsers: [], activeUsers: [] }
+      } else {
+        this.flightLoadData = []
+        this.routeMapData = { cities: {}, routes: [] }
       }
-
-      // 获取支付方式分布和票价区间分布
-      const visualizationResponse =
-        await api.admin.analytics.getVisualizationData({
-          params: { start_date: startDate, end_date: endDate }
-        })
-
-      /* debug */ console.log('可视化数据原始响应:', visualizationResponse)
-
-      const visualizationData =
-        visualizationResponse.data || visualizationResponse
-
-      if (visualizationData) {
-        // 处理支付方式数据
-        if (
-          visualizationData.payment_methods &&
-          Array.isArray(visualizationData.payment_methods)
-        ) {
-          this.paymentMethods = visualizationData.payment_methods
-        } else {
-          /* debug */ console.warn('未找到支付方式数据')
-          this.paymentMethods = []
-        }
-
-        // 处理票价区间数据
-        if (
-          visualizationData.ticket_price_ranges &&
-          Array.isArray(visualizationData.ticket_price_ranges)
-        ) {
-          this.ticketPriceRanges = visualizationData.ticket_price_ranges
-        } else {
-          /* debug */ console.warn('未找到票价区间数据')
-          this.ticketPriceRanges = []
-        }
-      }
-    },
-    async fetchUserData(startDate, endDate) {
-      // 获取用户数据
-      const userAnalyticsResponse = await api.admin.analytics.getUserAnalytics({
-        params: { start_date: startDate, end_date: endDate }
-      })
-
-      /* debug */ console.log('用户分析原始响应:', userAnalyticsResponse)
-
-      const userAnalyticsData =
-        userAnalyticsResponse.data || userAnalyticsResponse
-
-      if (userAnalyticsData) {
-        // 处理年龄分布数据
-        if (
-          userAnalyticsData.age_distribution &&
-          Array.isArray(userAnalyticsData.age_distribution)
-        ) {
-          this.userAgeData = userAnalyticsData.age_distribution
-        } else {
-          /* debug */ console.warn('未找到用户年龄分布数据')
-          this.userAgeData = []
-        }
-
-        // 处理用户增长数据
-        if (
-          userAnalyticsData.user_growth &&
-          Array.isArray(userAnalyticsData.user_growth) &&
-          userAnalyticsData.user_growth.length > 0
-        ) {
-          const growth = userAnalyticsData.user_growth
+      try {
+        if (tab === 'sales') {
+          const [sales, details] = await Promise.all([
+            analytics.getSalesTrend(params), analytics.getVisualizationData(params)
+          ])
+          if (request !== this.request) return
+          const trend = sales.sales_trend
+          this.salesData = {
+            dates: trend.map(item => item.date), revenue: trend.map(item => item.revenue),
+            count: trend.map(item => item.order_count)
+          }
+          const names = { wechat: '微信支付', alipay: '支付宝', creditcard: '信用卡' }
+          this.paymentMethods = details.payment_methods.map(row => ({ ...row, name: names[row.name] || row.name }))
+          this.ticketPriceRanges = details.ticket_price_ranges
+        } else if (tab === 'users') {
+          const data = await analytics.getUserAnalytics(params)
+          if (request !== this.request) return
+          this.userAgeData = data.age_distribution
           this.userGrowthData = {
-            dates: growth.map(item => item.month),
-            newUsers: growth.map(item => item.new_users),
-            activeUsers: growth.map(item => item.active_users)
+            dates: data.user_growth.map(item => item.month),
+            newUsers: data.user_growth.map(item => item.new_users),
+            activeUsers: data.user_growth.map(item => item.active_users)
           }
         } else {
-          /* debug */ console.warn('未找到用户增长数据')
-          this.userGrowthData = { dates: [], newUsers: [], activeUsers: [] }
+          const data = await analytics.getFlightAnalytics(params)
+          if (request !== this.request) return
+          this.flightLoadData = data.flight_load
+          this.routeMapData = data.route_map
         }
+      } catch (error) {
+        if (request === this.request) this.error = error.message || '数据加载失败，请刷新重试'
+      } finally {
+        if (request === this.request) this.loading = false
       }
-    },
-    async fetchFlightData(startDate, endDate) {
-      // 获取航班可视化数据
-      const flightAnalyticsResponse =
-        await api.admin.analytics.getFlightAnalytics({
-          params: { start_date: startDate, end_date: endDate }
-        })
-
-      /* debug */ console.log('航班可视化原始响应:', flightAnalyticsResponse)
-
-      const flightAnalyticsData =
-        flightAnalyticsResponse.data || flightAnalyticsResponse
-
-      if (flightAnalyticsData) {
-        // 处理航班载客率数据
-        if (
-          flightAnalyticsData.flight_load &&
-          Array.isArray(flightAnalyticsData.flight_load)
-        ) {
-          this.flightLoadData = flightAnalyticsData.flight_load
-        } else {
-          /* debug */ console.warn('未找到航班载客率数据')
-          this.flightLoadData = []
-        }
-
-        // 处理航线地图数据
-        if (flightAnalyticsData.route_map) {
-          this.routeMapData = flightAnalyticsData.route_map
-        } else {
-          /* debug */ console.warn('未找到航线地图数据')
-          this.routeMapData = { cities: {}, routes: [] }
-        }
-      }
-    },
-    refreshData() {
-      this.fetchData()
     }
   }
 })
@@ -805,32 +622,14 @@ export default defineComponent({
   }
 }
 
-.debug-toggle {
-  margin-bottom: 20px;
-}
-
-.debug-info {
-  background-color: white;
-  border-radius: 10px;
-  padding: 20px;
-  margin-bottom: 20px;
-  box-shadow: 0 2px 12px 0 rgba(0, 0, 0, 0.1);
-}
-
-.debug-section {
-  margin-bottom: 10px;
-}
-
-.debug-section h4 {
-  font-size: 16px;
-  margin-top: 0;
-  margin-bottom: 5px;
-  color: #333;
-  font-weight: 500;
-}
-
-.debug-section p {
-  margin: 0;
-  color: #666;
+.date-filter, .page-header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+.date-filter { max-width: 100%; }
+.date-filter .el-date-editor { max-width: 100%; }
+.chart-note { margin-bottom: 14px; color: #52697e; line-height: 1.7; font-size: 14px; }
+.chart-wrapper { min-width: 0; }
+.chart-wrapper :deep(.echarts) { flex: 1; min-height: 250px; }
+@media (max-width: 992px) {
+  .chart-wrapper { flex: none; width: 100%; }
+  .data-visualization { padding: 20px 14px; }
 }
 </style>

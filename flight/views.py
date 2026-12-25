@@ -1,6 +1,7 @@
 """航班视图模块，提供航班查询、预订、管理等 API 接口。"""
 import logging
 from decimal import Decimal
+from django.conf import settings
 from django.db import transaction
 from django.db.models import Exists, OuterRef
 from django_filters.rest_framework import DjangoFilterBackend
@@ -12,12 +13,13 @@ from rest_framework.response import Response
 
 from booking.models import Ticket
 from booking.services import InventoryService
-from core.config.airport_data import get_airport_info, get_airline_info
+from core.config.airport_data import get_airport_info
 from .filters import FlightFilter
 from .models import Flight, FlightSubscription
 from .seating import SeatLayout
 from .pricing import AIRPORT_FEE, FUEL_FEE, CABIN_MULTIPLIERS, cabin_fare
 from .serializers import FlightSerializer
+from .schedule import export_schedule, import_schedule
 
 class FlightWriteMixin:
     """管理接口和航班接口共用写入锁，避免将读到的旧库存写回数据库。"""
@@ -39,6 +41,15 @@ class FlightWriteMixin:
             raise serializers.ValidationError({'detail': '该航班已有出票记录，请改为取消航班'})
         self.perform_destroy(flight)
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+    @action(detail=False, methods=['get'])
+    def export_csv(self, request):
+        return export_schedule(self.filter_queryset(self.get_queryset()))
+
+    @action(detail=False, methods=['post'])
+    def import_csv(self, request):
+        preview = serializers.BooleanField().run_validation(request.data.get('preview', False))
+        return Response(import_schedule(request.FILES.get('file'), preview, self.get_serializer_context()))
 
     @transaction.atomic
     def set_status(self, flight_status):
@@ -176,62 +187,6 @@ class FlightViewSet(FlightWriteMixin, viewsets.ModelViewSet):
     def cancel_flight(self, request, pk=None):
         return self.set_status('canceled')
 
-    @action(detail=False, methods=['get'])
-    def export_csv(self, request):
-        import csv
-        from django.http import HttpResponse
-        response = HttpResponse(content_type='text/csv')
-        response['Content-Disposition'] = 'attachment; filename="flights.csv"'
-        writer = csv.writer(response)
-        headers = [
-            'flight_number', 'airline_name', 'departure_city', 'arrival_city',
-            'departure_time', 'arrival_time', 'price', 'discount',
-            'capacity', 'available_seats', 'status', 'aircraft_type'
-        ]
-        writer.writerow(headers)
-        for flight in self.get_queryset():
-            writer.writerow([
-                flight.flight_number, flight.airline_name,
-                flight.departure_city, flight.arrival_city,
-                flight.departure_time, flight.arrival_time,
-                flight.price, flight.discount,
-                flight.capacity, flight.available_seats,
-                flight.status, flight.aircraft_type
-            ])
-        return response
-
-    @action(detail=False, methods=['post'])
-    def import_csv(self, request):
-        file = request.FILES.get('file')
-        if not file:
-            return Response({'detail': '请上传 CSV 文件'}, status=status.HTTP_400_BAD_REQUEST)
-        import csv, io
-        decoded = file.read().decode('utf-8')
-        reader = csv.DictReader(io.StringIO(decoded))
-        created = updated = 0
-        for row in reader:
-            obj, created_flag = Flight.objects.update_or_create(
-                flight_number=row['flight_number'],
-                defaults={
-                    'airline_name': row.get('airline_name', ''),
-                    'departure_city': row['departure_city'],
-                    'arrival_city': row['arrival_city'],
-                    'departure_time': row['departure_time'],
-                    'arrival_time': row['arrival_time'],
-                    'price': row['price'],
-                    'discount': row.get('discount',1),
-                    'capacity': row['capacity'],
-                    'available_seats': row.get('available_seats', row['capacity']),
-                    'status': row.get('status','scheduled'),
-                    'aircraft_type': row['aircraft_type']
-                }
-            )
-            if created_flag:
-                created += 1
-            else:
-                updated += 1
-        return Response({'created': created, 'updated': updated})
-
     @action(detail=True, methods=['get'])
     def seats(self, request, pk=None):
         """按所选舱位返回实际座位，最后一排可能不满。"""
@@ -299,29 +254,8 @@ class FlightViewSet(FlightWriteMixin, viewsets.ModelViewSet):
         cabin_price = cabin_fare(flight, cabin_class)
         remaining = InventoryService.cabin_availability(flight)[cabin_class]
 
-        # 使用配置文件获取机场信息
-        departure_info = get_airport_info(flight.departure_city)
-        arrival_info = get_airport_info(flight.arrival_city)
-        
-        airport_info = {
-            'departure': {
-                'name': departure_info['name'],
-                'code': departure_info['code'],
-                'terminal': departure_info['terminal'],
-                'city': flight.departure_city
-            },
-            'arrival': {
-                'name': arrival_info['name'],
-                'code': arrival_info['code'],
-                'terminal': arrival_info['terminal'],
-                'city': flight.arrival_city
-            }
-        }
-        
-        # 使用配置文件获取航空公司信息
-        airline_info = get_airline_info(flight.airline_name)
-        airline_logo = airline_info['logo_url']
-        
+        airport_info = {side: get_airport_info(flight, side) for side in ('departure', 'arrival')}
+
         # 返回详细信息，确保与前端期望的格式一致
         return Response({
             # 基本信息 - 确保ID字段存在
@@ -332,8 +266,8 @@ class FlightViewSet(FlightWriteMixin, viewsets.ModelViewSet):
             # 航空公司信息
             'airlineName': flight.airline_name,
             'airline_name': flight.airline_name,
-            'airlineLogo': airline_logo,
-            'airline_logo': airline_logo,
+            'airlineLogo': None,
+            'airline_logo': None,
             
             # 城市信息
             'departureCity': flight.departure_city,
@@ -350,6 +284,9 @@ class FlightViewSet(FlightWriteMixin, viewsets.ModelViewSet):
             
             # 价格信息
             'price': float(flight.price),
+            'payment_mode': 'demo' if settings.DEMO_PAYMENTS_ENABLED else 'unavailable',
+            'gate': flight.gate,
+            'boarding_time': flight.boarding_time,
             'cabinPrice': cabin_price,
             'cabin_price': cabin_price,
             'airport_fee': AIRPORT_FEE,
@@ -362,6 +299,7 @@ class FlightViewSet(FlightWriteMixin, viewsets.ModelViewSet):
             
             # 航班信息
             'aircraft': flight.aircraft_type,
+            'direct_flight': flight.direct_flight,
             'status': flight.status,
             
             # 机场详细信息
@@ -376,9 +314,6 @@ class FlightViewSet(FlightWriteMixin, viewsets.ModelViewSet):
             'entertainment': flight.entertainment,
             'powerOutlets': flight.power_outlet,
             'power_outlets': flight.power_outlet,
-            'seatPitch': 31 if cabin_class == 'economy' else (38 if cabin_class == 'business' else 45),  # 座椅间距
-            'seat_pitch': 31 if cabin_class == 'economy' else (38 if cabin_class == 'business' else 45),
-            
             # 当前查询的舱位类型
             'cabinClass': cabin_class,
             'cabin_class': cabin_class

@@ -1,374 +1,70 @@
 import datetime
-import random
 from decimal import Decimal, ROUND_HALF_UP
 
-from django.db.models import Sum, Count, Avg, F
-from django.db.models.functions import TruncDay, TruncWeek, TruncMonth
-from django.utils.timezone import localdate, make_aware, now
+from django.db.models import Sum, Count, Avg, F, Q
+from django.db.models.functions import TruncMonth
+from django.utils.timezone import localdate, make_aware
 from rest_framework import permissions, serializers
 from rest_framework.response import Response
 
 from rest_framework.views import APIView
 
-from accounts.permissions import is_app_admin
+from accounts.permissions import is_app_admin, IsAdminUser
 
 from accounts.models import User
 from booking.models import Order, Ticket
 from flight.models import Flight
+from . import reporting
+from .reporting import sales_period
 from .services import ticket_sales
 
 
-def sales_period(params):
-    """日期选择器的结束日期包含全天，ISO 时间则保留请求的时刻。"""
-    def parse(field, end=False):
-        raw = params.get(field)
-        if not raw:
-            return None
-        if isinstance(raw, str) and len(raw) == 10:
-            day = serializers.DateField().run_validation(raw)
-            return make_aware(datetime.datetime.combine(day, datetime.time.max if end else datetime.time.min))
-        return serializers.DateTimeField().run_validation(raw)
-
-    start, end = parse('start_date'), parse('end_date', True)
-    if start and end and start > end:
-        raise serializers.ValidationError({'detail': '开始日期不能晚于结束日期'})
-    return start, end
-
-
 class AnalyticsOverview(APIView):
-    """提供数据分析与报表概览接口，仅管理员可访问"""
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [IsAdminUser]
 
     def get(self, request):
-        user = request.user
-        if not is_app_admin(user):
-            return Response({'detail': '权限不足'}, status=403)
-        
-        # 获取时间周期参数
-        period = request.query_params.get('period', 'week')  # 默认显示本周数据
-        today = now().date()
-        
-        if period == 'day':
-            # 今日与昨日对比
-            start_date = today
-            compare_start_date = today - datetime.timedelta(days=1)
-            compare_end_date = today - datetime.timedelta(days=1)
-        elif period == 'month':
-            # 本月与上月对比
-            start_date = today.replace(day=1)
-            last_month = today.month - 1 if today.month > 1 else 12
-            last_month_year = today.year if today.month > 1 else today.year - 1
-            compare_start_date = datetime.date(last_month_year, last_month, 1)
-            # 获取上月的最后一天
-            if last_month == 12:
-                compare_end_date = datetime.date(last_month_year, 12, 31)
-            else:
-                compare_end_date = datetime.date(last_month_year, last_month + 1, 1) - datetime.timedelta(days=1)
-        else:  # week
-            # 本周与上周对比
-            start_of_week = today - datetime.timedelta(days=today.weekday())
-            start_date = start_of_week
-            compare_start_date = start_of_week - datetime.timedelta(weeks=1)
-            compare_end_date = start_date - datetime.timedelta(days=1)
-        
-        # 计算当前统计数据
-        current_flights = Flight.objects.filter(departure_time__date__gte=start_date).count()
-        current_users = User.objects.filter(date_joined__date__gte=start_date).count()
-        current_orders = Order.objects.filter(created_at__date__gte=start_date).count()
-        current_revenue = Order.objects.filter(
-            status='paid', 
-            paid_at__date__gte=start_date
-        ).aggregate(total=Sum('total_price'))['total'] or 0
-        
-        # 计算对比周期数据
-        compare_flights = Flight.objects.filter(
-            departure_time__date__gte=compare_start_date,
-            departure_time__date__lte=compare_end_date
-        ).count()
-        compare_users = User.objects.filter(
-            date_joined__date__gte=compare_start_date,
-            date_joined__date__lte=compare_end_date
-        ).count()
-        compare_orders = Order.objects.filter(
-            created_at__date__gte=compare_start_date,
-            created_at__date__lte=compare_end_date
-        ).count()
-        compare_revenue = Order.objects.filter(
-            status='paid',
-            paid_at__date__gte=compare_start_date,
-            paid_at__date__lte=compare_end_date
-        ).aggregate(total=Sum('total_price'))['total'] or 0
-        
-        # 计算增长率
-        flights_growth = calculate_growth(current_flights, compare_flights)
-        users_growth = calculate_growth(current_users, compare_users)
-        orders_growth = calculate_growth(current_orders, compare_orders)
-        revenue_growth = calculate_growth(current_revenue, compare_revenue)
-        
-        # 获取总数据
-        total_flights = Flight.objects.count()
-        total_users = User.objects.count()
-        total_orders = Order.objects.count()
-        total_revenue = Order.objects.filter(status='paid').aggregate(total=Sum('total_price'))['total'] or 0
-        
-        # 最近7天销售趋势
-        trend = []
-        for i in range(6, -1, -1):  # 从6天前到今天
-            day = today - datetime.timedelta(days=i)
-            revenue = Order.objects.filter(status='paid', paid_at__date=day).aggregate(sum=Sum('total_price'))['sum'] or 0
-            orders = Order.objects.filter(created_at__date=day).count()
-            trend.append([day.strftime('%Y-%m-%d'), float(revenue), orders])
-        
-        # 获取热门目的地
-        popular_destinations = []
-        destinations = Flight.objects.values('arrival_city').annotate(
-            count=Count('id')
-        ).order_by('-count')[:5]  # 获取前5名目的地
-        
-        # 计算总航班数用于计算百分比
-        total_destination_count = sum(d['count'] for d in destinations)
-        for dest in destinations:
-            popular_destinations.append({
-                'name': dest['arrival_city'],
-                'value': dest['count']
-            })
-        
-        # 如果目的地少于5个，添加"其他"类别
-        if len(popular_destinations) < 5:
-            other_count = total_flights - sum(d['value'] for d in popular_destinations)
-            if other_count > 0:
-                popular_destinations.append({
-                    'name': '其他',
-                    'value': other_count
-                })
-        
-        # 获取航班座位利用率
-        domestic_flights = Flight.objects.filter(is_international=False).annotate(
-            occupancy=100 * (1 - F('available_seats') / F('capacity'))
-        ).aggregate(avg=Avg('occupancy'))['avg'] or 0
-        
-        international_flights = Flight.objects.filter(is_international=True).annotate(
-            occupancy=100 * (1 - F('available_seats') / F('capacity'))
-        ).aggregate(avg=Avg('occupancy'))['avg'] or 0
-        
-        seat_utilization = [
-            {'name': '国内航线', 'value': round(domestic_flights)},
-            {'name': '国际航线', 'value': round(international_flights)}
-        ]
-        
-        # 获取用户增长趋势
-        user_growth_data = []
-        for i in range(6, -1, -1):  # 从6天前到今天
-            day = today - datetime.timedelta(days=i)
-            new_users = User.objects.filter(date_joined__date=day).count()
-            user_growth_data.append([day.strftime('%Y-%m-%d'), new_users])
-        
-        # 订单完成情况
-        order_status = Order.objects.values('status').annotate(count=Count('id'))
-        order_status_map = {
-            'completed': '已完成',
-            'paid': '已支付',
-            'pending': '待付款',
-            'canceled': '已取消',
-            'cancelled': '已取消',
-            'refunded': '已退款'
-        }
-        
-        order_status_data = []
-        for status in order_status:
-            status_name = order_status_map.get(status['status'], status['status'])
-            order_status_data.append({
-                'name': status_name,
-                'value': status['count']
-            })
-        
-        return Response({
-            'stats': {
-                'flights': total_flights,
-                'flightsGrowth': flights_growth,
-                'users': total_users,
-                'usersGrowth': users_growth,
-                'orders': total_orders,
-                'ordersGrowth': orders_growth,
-                'revenue': float(total_revenue or 0),
-                'revenueGrowth': revenue_growth
-            },
-            'revenueData': trend,
-            'popularDestinations': popular_destinations,
-            'seatUtilization': seat_utilization,
-            'userGrowthData': user_growth_data,
-            'orderStatusData': order_status_data
-        })
+        return Response({**reporting.overview(request.query_params), 'can_manage_settings': request.user.is_staff})
 
-def calculate_growth(current, previous):
-    """计算增长率百分比"""
-    if previous == 0:
-        return 100.0 if current > 0 else 0.0
-    return round((current - previous) / previous * 100, 1)
 
 class FlightAnalytics(APIView):
-    """航班数据分析接口，仅管理员可访问"""
-    permission_classes = [permissions.IsAuthenticated]
-    
+    permission_classes = [IsAdminUser]
+
     def get(self, request):
-        user = request.user
-        if not is_app_admin(user):
-            return Response({'detail': '权限不足'}, status=403)
-            
-        # 获取时间范围参数
-        start_date = request.query_params.get('start_date')
-        end_date = request.query_params.get('end_date')
-        
-        queryset = Flight.objects.all()
-        if start_date:
-            queryset = queryset.filter(departure_time__gte=start_date)
-        if end_date:
-            queryset = queryset.filter(departure_time__lte=end_date)
-            
-        # 热门航线统计
-        popular_routes = queryset.values('departure_city', 'arrival_city')\
-            .annotate(count=Count('id'))\
-            .order_by('-count')[:10]
-            
-        # 平均上座率
-        flights = queryset.annotate(
-            occupancy_rate=100 * (1 - F('available_seats') / F('capacity'))
-        ).aggregate(avg_occupancy=Avg('occupancy_rate'))
-        
-        # 按航线分类的收入
-        route_revenue = []
-        for route in popular_routes:
-            departure = route['departure_city']
-            arrival = route['arrival_city']
-            flights_ids = queryset.filter(
-                departure_city=departure, 
-                arrival_city=arrival
-            ).values_list('id', flat=True)
-            
-            revenue = Ticket.objects.filter(
-                flight_id__in=flights_ids, 
-                status='valid'
-            ).aggregate(
-                total=Sum('price')
-            )['total'] or 0
-            
-            route_revenue.append({
-                'route': f"{departure} - {arrival}",
-                'revenue': revenue,
-                'flight_count': route['count']
-            })
-        
-        return Response({
-            'popular_routes': popular_routes,
-            'avg_occupancy_rate': flights['avg_occupancy'],
-            'route_revenue': route_revenue
-        })
-        
+        return Response(reporting.flight_report(request.query_params))
+
+
 class RevenueAnalytics(APIView):
-    """收入分析接口，仅管理员可访问"""
-    permission_classes = [permissions.IsAuthenticated]
-    
+    permission_classes = [IsAdminUser]
+
     def get(self, request):
-        user = request.user
-        if not is_app_admin(user):
-            return Response({'detail': '权限不足'}, status=403)
-            
-        # 获取时间范围参数
-        start_date = request.query_params.get('start_date')
-        end_date = request.query_params.get('end_date')
-        
-        orders = Order.objects.filter(status='paid')
-        if start_date:
-            orders = orders.filter(paid_at__date__gte=start_date)
-        if end_date:
-            orders = orders.filter(paid_at__date__lte=end_date)
-            
-        # 总收入
-        total_revenue = orders.aggregate(total=Sum('total_price'))['total'] or 0
-        
-        # 按月收入趋势
-        monthly_trend = orders.annotate(
-            month=TruncMonth('paid_at')
-        ).values('month').annotate(
-            revenue=Sum('total_price')
-        ).order_by('month')
-        
-        # 将日期转为字符串以便前端使用
-        monthly_result = []
-        for item in monthly_trend:
-            if item['month']:
-                monthly_result.append({
-                    'month': item['month'].strftime('%Y-%m'),
-                    'revenue': item['revenue'] or 0
-                })
-        
-        # 按支付方式收入
-        payment_methods = orders.values('payment_method').annotate(
-            revenue=Sum('total_price'),
-            count=Count('id')
-        ).order_by('-revenue')
-        
-        return Response({
-            'total_revenue': total_revenue,
-            'monthly_trend': monthly_result,
-            'payment_methods': list(payment_methods)
-        })
-        
+        return Response(reporting.revenue_report(request.query_params))
+
+
 class BusinessIntelligence(APIView):
-    """商业智能分析接口，仅管理员可访问"""
-    permission_classes = [permissions.IsAuthenticated]
-    
+    permission_classes = [IsAdminUser]
+
     def get(self, request):
-        user = request.user
-        if not is_app_admin(user):
-            return Response({'detail': '权限不足'}, status=403)
-            
-        # 获取时间范围参数
-        start_date = request.query_params.get('start_date')
-        end_date = request.query_params.get('end_date')
-        
-        # 计算客户平均价值
-        orders = Order.objects.filter(status='paid')
-        if start_date:
-            orders = orders.filter(paid_at__date__gte=start_date)
-        if end_date:
-            orders = orders.filter(paid_at__date__lte=end_date)
-            
-        user_stats = orders.values('user').annotate(
-            total_spent=Sum('total_price'),
-            order_count=Count('id')
-        ).aggregate(
-            avg_value=Avg('total_spent'),
-            avg_orders=Avg('order_count')
+        start, end = sales_period(request.query_params)
+        tickets = reporting.sold_tickets(start, end)
+        user_stats = tickets.values('order__user_id').annotate(
+            total_spent=Sum('price'), order_count=Count('order_id', distinct=True)
+        ).aggregate(avg_value=Avg('total_spent'), avg_orders=Avg('order_count'))
+        days = (7, 14, 30, 60, 90)
+        lead_times = tickets.filter(flight__departure_time__gt=F('order__created_at')).aggregate(
+            total=Count('pk'), **{
+                str(day): Count('pk', filter=Q(
+                    flight__departure_time__lte=F('order__created_at') + datetime.timedelta(days=day)
+                )) for day in days
+            }
         )
-        
-        # 销售转化率（假设以访问航班详情为起点，预订为转化）
-        # 注意：这里是模拟数据，实际应该结合前端日志
-        conversion_rate = {
-            'viewed': 1000,  # 模拟数据
-            'booked': orders.count(),
-            'rate': orders.count() / 1000 * 100 if orders.count() else 0
-        }
-        
-        # 预订提前期分析
-        advance_booking = []
-        for days in [7, 14, 30, 60, 90]:
-            count = Ticket.objects.filter(
-                order__status='paid',
-                flight__departure_time__gt=F('created_at'),
-                flight__departure_time__lte=F('created_at') + datetime.timedelta(days=days)
-            ).count()
-            advance_booking.append({
-                'days': days,
-                'count': count,
-                'percentage': count / Ticket.objects.filter(order__status='paid').count() * 100 if count else 0
-            })
-            
         return Response({
             'user_stats': user_stats,
-            'conversion_rate': conversion_rate,
-            'advance_booking': advance_booking
+            'conversion_rate': reporting.booking_conversion(start, end),
+            'advance_booking': [{'days': day, 'count': lead_times[str(day)],
+                                 'percentage': reporting.percent(lead_times[str(day)], lead_times['total'])}
+                                for day in days]
         })
+
 
 class DataVisualization(APIView):
     """数据可视化接口，仅管理员可访问"""
@@ -379,10 +75,13 @@ class DataVisualization(APIView):
         if not is_app_admin(user):
             return Response({'detail': '权限不足'}, status=403)
             
+        start, end = sales_period(request.query_params)
+        tickets = reporting.sold_tickets(start, end)
+        flights = reporting.within(Flight.objects.exclude(status='canceled'), 'departure_time', start, end)
         # 各个城市出发/到达的航班数
         city_flights = {}
-        departures = Flight.objects.values('departure_city').annotate(count=Count('id'))
-        arrivals = Flight.objects.values('arrival_city').annotate(count=Count('id'))
+        departures = flights.values('departure_city').annotate(count=Count('id'))
+        arrivals = flights.values('arrival_city').annotate(count=Count('id'))
         
         for city in departures:
             if city['departure_city'] not in city_flights:
@@ -411,7 +110,7 @@ class DataVisualization(APIView):
             'business': '商务舱',
             'first': '头等舱'
         }
-        cabin_data = Ticket.objects.values('cabin_class').annotate(
+        cabin_data = tickets.values('cabin_class').annotate(
             count=Count('id'),
             revenue=Sum('price')
         )
@@ -423,43 +122,21 @@ class DataVisualization(APIView):
                 'revenue': float(item['revenue']) if item['revenue'] else 0
             })
         
-        # 票价区间分布 - 从 Ticket.price 聚合计算真实数据
-        tickets = Ticket.objects.all()
-        
-        # 定义票价区间
-        price_ranges = [
-            {'min': 0, 'max': 500, 'name': '0-500元'},
-            {'min': 500, 'max': 1000, 'name': '500-1000元'},
-            {'min': 1000, 'max': 1500, 'name': '1000-1500元'},
-            {'min': 1500, 'max': 2000, 'name': '1500-2000元'},
-            {'min': 2000, 'max': 9999999, 'name': '2000元以上'}
-        ]
-        
-        # 计算每个区间的票数
-        ticket_price_ranges = []
-        for price_range in price_ranges:
-            count = tickets.filter(price__gte=price_range['min'], price__lt=price_range['max']).count()
-            ticket_price_ranges.append({
-                'name': price_range['name'],
-                'value': count
-            })
-        
-        # 支付方式分布 - 从 Order.payment_method 聚合计算真实数据
-        payment_data = Order.objects.filter(
-            status='paid',
-            payment_method__isnull=False
-        ).exclude(
-            payment_method=''
-        ).values('payment_method').annotate(
-            value=Count('id')
-        )
-        payment_methods = []
-        for item in payment_data:
-            payment_methods.append({
-                'name': item['payment_method'],
-                'value': item['value']
-            })
-            
+        bands = {
+            '0-500元': Q(price__lt=500),
+            '500-1000元': Q(price__gte=500, price__lt=1000),
+            '1000-1500元': Q(price__gte=1000, price__lt=1500),
+            '1500-2000元': Q(price__gte=1500, price__lt=2000),
+            '2000元以上': Q(price__gte=2000)
+        }
+        counts = tickets.aggregate(**{
+            f'band_{index}': Count('pk', filter=condition) for index, condition in enumerate(bands.values())
+        })
+        ticket_price_ranges = [{'name': name, 'value': counts[f'band_{i}']} for i, name in enumerate(bands)]
+        methods = (tickets.exclude(order__payment_method__isnull=True).exclude(order__payment_method='')
+                   .values('order__payment_method').annotate(value=Count('order_id', distinct=True)))
+        payment_methods = [{'name': item['order__payment_method'], 'value': item['value']} for item in methods]
+
         return Response({
             'city_data': city_data[:10],  # 只返回前10个城市
             'cabin_distribution': cabin_distribution,
@@ -509,6 +186,8 @@ class SystemLog(APIView):
         except (ValueError, TypeError):
             limit = self.DEFAULT_LIMIT
         
+        limit = min(limit, 1000)
+
         # 验证日志级别参数
         if level and level.upper() not in self.SUPPORTED_LEVELS:
             level = None
@@ -569,44 +248,24 @@ class SystemLog(APIView):
         
         try:
             with open(log_file_path, 'r', encoding='utf-8', errors='replace') as f:
-                # 读取所有行
-                lines = f.readlines()
-                
-                # 从后往前读取，获取最新的日志
-                for line in reversed(lines):
-                    log_entry = self._parse_log_line(line.strip())
-                    
-                    if log_entry is None:
+                from collections import deque
+
+                # 文件可能很大，只保留符合条件的最近 limit 条。
+                latest = deque(maxlen=limit)
+                for line in f:
+                    entry = self._parse_log_line(line.strip())
+                    if not entry or (level and entry['level'] != level):
                         continue
-                    
-                    # 应用日志级别筛选
-                    if level and log_entry['level'] != level:
+                    day = entry['timestamp'][:10]
+                    if (start_date and day < start_date.isoformat()) or (end_date and day > end_date.isoformat()):
                         continue
-                    
-                    # 应用时间范围筛选
-                    if start_date or end_date:
-                        try:
-                            log_date = datetime.datetime.strptime(
-                                log_entry['timestamp'][:10], '%Y-%m-%d'
-                            ).date()
-                            
-                            if start_date and log_date < start_date:
-                                continue
-                            if end_date and log_date > end_date:
-                                continue
-                        except (ValueError, IndexError):
-                            continue
-                    
-                    logs.append(log_entry)
-                    
-                    # 达到数量限制时停止
-                    if len(logs) >= limit:
-                        break
-            
+                    latest.append(entry)
+                logs = list(reversed(latest))
+
             return logs, None
             
-        except IOError as e:
-            return [], f'读取日志文件失败: {str(e)}'
+        except IOError:
+            return [], '读取日志文件失败'
     
     def _parse_log_line(self, line):
         """解析单行日志
@@ -664,67 +323,13 @@ class SystemLog(APIView):
             return None
 
 class SalesTrend(APIView):
-    """销售趋势分析接口"""
-    permission_classes = [permissions.IsAuthenticated]
-    
+    permission_classes = [IsAdminUser]
+
     def get(self, request):
-        user = request.user
-        if not is_app_admin(user):
-            return Response({'detail': '权限不足'}, status=403)
-        
-        # 获取时间范围参数
-        start_date = request.query_params.get('start_date')
-        end_date = request.query_params.get('end_date')
-        
-        # 获取时间单位参数(day, week, month)
-        time_unit = request.query_params.get('time_unit', 'day')
-        
-        # 准备销售数据
-        orders = Order.objects.filter(status='paid')
-        if start_date:
-            orders = orders.filter(created_at__gte=start_date)
-        if end_date:
-            orders = orders.filter(created_at__lte=end_date)
-        
-        # 根据时间单位聚合数据
-        if time_unit == 'week':
-            # 按周聚合
-            sales_data = orders.annotate(
-                date=TruncWeek('created_at')
-            ).values('date').annotate(
-                revenue=Sum('total_price'),
-                count=Count('id')
-            ).order_by('date')
-        elif time_unit == 'month':
-            # 按月聚合
-            sales_data = orders.annotate(
-                date=TruncMonth('created_at')
-            ).values('date').annotate(
-                revenue=Sum('total_price'),
-                count=Count('id')
-            ).order_by('date')
-        else:
-            # 默认按天聚合
-            sales_data = orders.annotate(
-                date=TruncDay('created_at')
-            ).values('date').annotate(
-                revenue=Sum('total_price'),
-                count=Count('id')
-            ).order_by('date')
-        
-        # 格式化结果
-        result = []
-        for item in sales_data:
-            result.append({
-                'date': item['date'].strftime('%Y-%m-%d'),
-                'revenue': float(item['revenue']) if item['revenue'] else 0,
-                'count': item['count']
-            })
-        
-        return Response({
-            'sales_trend': result,
-            'time_unit': time_unit
-        })
+        unit = reporting.time_unit(request.query_params)
+        tickets = reporting.sold_tickets(*sales_period(request.query_params))
+        return Response({'sales_trend': reporting.revenue_trend(tickets, unit), 'time_unit': unit})
+
 
 class UserAnalytics(APIView):
     """用户分析接口"""
@@ -755,45 +360,40 @@ class UserAnalytics(APIView):
             {'name': '50岁以上', 'min': 51, 'max': 200}
         ]
         
-        # 计算每个年龄区间的乘客数量
-        age_distribution = []
-        for age_range in age_ranges:
-            # 计算出生日期范围
-            # 年龄 >= min_age 意味着 birth_date <= today - min_age 年
-            # 年龄 < max_age 意味着 birth_date > today - max_age 年
-            max_birth_date = years_ago(age_range['min'])
-            min_birth_date = years_ago(age_range['max'])
-            
-            count = Passenger.objects.filter(
-                birth_date__gt=min_birth_date,
-                birth_date__lte=max_birth_date
-            ).count()
-            
-            age_distribution.append({
-                'age_range': age_range['name'],
-                'count': count
-            })
-        
-        # 按本地月份分组，一次查询注册数，一次查询活跃数，再补齐空月份。
-        first_month = (today - datetime.timedelta(days=365)).replace(day=1)
-        start = make_aware(datetime.datetime.combine(first_month, datetime.time.min))
+        from core.models import SystemLog as Activity
 
-        def monthly_counts(field):
-            groups = (User.objects.filter(**{field + '__gte': start})
-                      .annotate(month=TruncMonth(field))
-                      .values('month').annotate(total=Count('pk')).order_by())
+        start, end = sales_period(request.query_params)
+        passengers = reporting.within(Passenger.objects.all(), 'created_at', start, end)
+        totals = passengers.aggregate(**{
+            f'age_{i}': Count('pk', filter=Q(birth_date__gt=years_ago(item['max']),
+                                             birth_date__lte=years_ago(item['min'])))
+            for i, item in enumerate(age_ranges)
+        })
+        age_distribution = [{'age_range': item['name'], 'count': totals[f'age_{i}']}
+                            for i, item in enumerate(age_ranges)]
+        until = localdate(end) if end else today
+        first_month = (localdate(start) if start else until - datetime.timedelta(days=365)).replace(day=1)
+        if (until - first_month).days > 3660:
+            raise serializers.ValidationError({'detail': '用户增长查询的日期跨度请控制在十年内'})
+        start = start or make_aware(datetime.datetime.combine(first_month, datetime.time.min))
+
+        def monthly_counts(qs, field, target):
+            groups = (reporting.within(qs, field, start, end).annotate(month=TruncMonth(field))
+                      .values('month').annotate(total=Count(target, distinct=True)).order_by())
             return {row['month'].date(): row['total'] for row in groups}
 
-        new_users = monthly_counts('date_joined')
-        active_users = monthly_counts('last_login')
+        new_users = monthly_counts(User.objects.all(), 'date_joined', 'pk')
+        active_users = monthly_counts(Activity.objects.all(), 'created_at', 'user_id')
         user_growth = []
         month = first_month
-        while month <= today:
+        while month <= until:
             user_growth.append({
                 'month': month.strftime('%Y-%m'),
                 'new_users': new_users.get(month, 0),
                 'active_users': active_users.get(month, 0),
             })
+            if month.year == 9999 and month.month == 12:
+                break
             month = (month + datetime.timedelta(days=32)).replace(day=1)
 
         return Response({
@@ -857,31 +457,27 @@ class FlightVisualization(APIView):
         '烟台': [121.391382, 37.539297],
     }
     
+    @classmethod
+    def coordinates(cls):
+        from core.models import City
+
+        coords = dict(cls.CITY_COORDINATES)
+        cities = City.objects.filter(longitude__isnull=False, latitude__isnull=False)
+        coords.update({city.name: [float(city.longitude), float(city.latitude)] for city in cities})
+        return coords
+
     def get(self, request):
         user = request.user
         if not is_app_admin(user):
             return Response({'detail': '权限不足'}, status=403)
         
-        # 获取航线载客率数据 - 使用真实数据
-        # 上座率 = (capacity - available_seats) / capacity * 100
-        routes = Flight.objects.values('departure_city', 'arrival_city').annotate(
-            avg_occupancy=Avg(100 * (F('capacity') - F('available_seats')) / F('capacity')),
-            flight_count=Count('id')
-        ).order_by('-flight_count')[:10]  # 取前10条热门航线
-        
-        flight_load = []
-        for route in routes:
-            flight_load.append({
-                'name': f"{route['departure_city']}-{route['arrival_city']}",
-                'value': round(route['avg_occupancy']) if route['avg_occupancy'] else 0
-            })
-        
-        # 构建航线地图数据 - 使用真实航线数据
-        # 获取所有航线及其航班数量
-        all_routes = Flight.objects.values('departure_city', 'arrival_city').annotate(
-            count=Count('id')
-        ).order_by('-count')
-        
+        flights = reporting.within(Flight.objects.all(), 'departure_time', *sales_period(request.query_params))
+        all_routes = list(reporting.route_occupancy(flights))
+        flight_load = [{
+            'name': f"{route['departure_city']}-{route['arrival_city']}",
+            'value': reporting.percent(route['occupied'], route['capacity_sum'])
+        } for route in all_routes[:10]]
+
         # 收集所有涉及的城市
         cities_in_routes = set()
         for route in all_routes:
@@ -889,10 +485,8 @@ class FlightVisualization(APIView):
             cities_in_routes.add(route['arrival_city'])
         
         # 构建城市坐标数据（只包含有航线的城市）
-        city_coordinates = {}
-        for city in cities_in_routes:
-            if city in self.CITY_COORDINATES:
-                city_coordinates[city] = self.CITY_COORDINATES[city]
+        coords = self.coordinates()
+        city_coordinates = {city: coords[city] for city in cities_in_routes if city in coords}
         
         # 构建航线数据
         route_lines = []
@@ -965,78 +559,11 @@ class RouteAnalytics(APIView):
 
 
 class SalesAnalytics(APIView):
-    """销售分析接口"""
-    permission_classes = [permissions.IsAuthenticated]
-    
+    permission_classes = [IsAdminUser]
+
     def get(self, request):
-        user = request.user
-        if not is_app_admin(user):
-            return Response({'detail': '权限不足'}, status=403)
-        
-        # 获取时间范围参数
-        start_date = request.query_params.get('start_date')
-        end_date = request.query_params.get('end_date')
-        
-        # 获取时间单位参数(day, week, month)
-        time_unit = request.query_params.get('time_unit', 'day')
-        
-        # 准备销售数据
-        orders = Order.objects.filter(status='paid')
-        if start_date:
-            orders = orders.filter(created_at__gte=start_date)
-        if end_date:
-            orders = orders.filter(created_at__lte=end_date)
-        
-        # 根据时间单位聚合数据
-        if time_unit == 'week':
-            # 按周聚合
-            sales_data = orders.annotate(
-                date=TruncWeek('created_at')
-            ).values('date').annotate(
-                revenue=Sum('total_price'),
-                order_count=Count('id'),
-                avg_order_value=Avg('total_price')
-            ).order_by('date')
-        elif time_unit == 'month':
-            # 按月聚合
-            sales_data = orders.annotate(
-                date=TruncMonth('created_at')
-            ).values('date').annotate(
-                revenue=Sum('total_price'),
-                order_count=Count('id'),
-                avg_order_value=Avg('total_price')
-            ).order_by('date')
-        else:
-            # 默认按天聚合
-            sales_data = orders.annotate(
-                date=TruncDay('created_at')
-            ).values('date').annotate(
-                revenue=Sum('total_price'),
-                order_count=Count('id'),
-                avg_order_value=Avg('total_price')
-            ).order_by('date')
-        
-        # 计算同比增长率（假设有去年同期数据）
-        # 这里使用模拟数据
-        import random
-        for item in sales_data:
-            item['growth_rate'] = round(random.uniform(-15, 25), 2)  # 随机增长率
-            
-        # 格式化结果
-        result = []
-        for item in sales_data:
-            result.append({
-                'date': item['date'].strftime('%Y-%m-%d'),
-                'revenue': float(item['revenue']) if item['revenue'] else 0,
-                'order_count': item['order_count'],
-                'avg_order_value': float(item['avg_order_value']) if item['avg_order_value'] else 0,
-                'growth_rate': item.get('growth_rate', 0)
-            })
-        
-        return Response({
-            'sales_trend': result,
-            'time_unit': time_unit
-        })
+        return Response(reporting.sales_with_growth(request.query_params))
+
 
 class CustomerSegments(APIView):
     """客户分群分析接口
@@ -1295,70 +822,29 @@ class RouteMap(APIView):
         if not is_app_admin(user):
             return Response({'detail': '权限不足'}, status=403)
         
-        # 获取所有航线数据
-        routes = Flight.objects.values('departure_city', 'arrival_city').annotate(
-            count=Count('id'),
-            revenue=Sum(F('price') * (F('capacity') - F('available_seats')))
-        ).order_by('-count')
-        
-        # 城市坐标数据（实际应该从地理数据库获取）
-        city_coordinates = {
-            '北京': [116.405285, 39.904989],
-            '上海': [121.472644, 31.231706],
-            '广州': [113.280637, 23.125178],
-            '深圳': [114.085947, 22.547],
-            '成都': [104.065735, 30.659462],
-            '西安': [108.948024, 34.263161],
-            '杭州': [120.153576, 30.287459],
-            '重庆': [106.504962, 29.533155],
-            '南京': [118.767413, 32.041544],
-            '武汉': [114.298572, 30.584355]
-        }
-        
-        # 获取城市列表
-        cities = set()
-        for route in routes:
-            cities.add(route['departure_city'])
-            cities.add(route['arrival_city'])
-        
-        # 计算每个城市的航班总数
-        city_traffic = {}
-        for city in cities:
-            departures = Flight.objects.filter(departure_city=city).count()
-            arrivals = Flight.objects.filter(arrival_city=city).count()
-            city_traffic[city] = departures + arrivals
-        
-        # 生成航线数据
-        route_data = []
-        for route in routes:
-            dep = route['departure_city']
-            arr = route['arrival_city']
-            
-            # 如果有坐标信息（如果没有，可以考虑使用地理编码服务）
-            if dep in city_coordinates and arr in city_coordinates:
-                route_data.append({
-                    'route': f"{dep}-{arr}",
-                    'from': dep,
-                    'to': arr,
-                    'coords': [city_coordinates[dep], city_coordinates[arr]],
-                    'count': route['count'],
-                    'revenue': float(route['revenue']) if route['revenue'] else 0
+        flights = reporting.within(Flight.objects.exclude(status='canceled'), 'departure_time',
+                                   *sales_period(request.query_params))
+        sales = (reporting.sold_tickets().filter(flight_id__in=flights.values('pk'))
+                 .values('flight__departure_city', 'flight__arrival_city').annotate(amount=Sum('price')))
+        amounts = {(r['flight__departure_city'], r['flight__arrival_city']): r['amount'] for r in sales}
+        coords = FlightVisualization.coordinates()
+        traffic = {}
+        lines = []
+        for route in reporting.route_occupancy(flights):
+            dep, arr = route['departure_city'], route['arrival_city']
+            for city in (dep, arr):
+                traffic[city] = traffic.get(city, 0) + route['count']
+            if dep in coords and arr in coords:
+                lines.append({
+                    'route': f'{dep}-{arr}', 'from': dep, 'to': arr, 'coords': [coords[dep], coords[arr]],
+                    'count': route['count'], 'revenue': reporting.money(amounts.get((dep, arr)))
                 })
-        
-        city_data = []
-        for city, traffic in city_traffic.items():
-            if city in city_coordinates:
-                city_data.append({
-                    'name': city,
-                    'coords': city_coordinates[city],
-                    'traffic': traffic,
-                    'value': traffic
-                })
-        
         return Response({
-            'routes': route_data,
-            'cities': city_data
+            'routes': lines,
+            'cities': [{'name': city, 'coords': coords[city], 'traffic': count, 'value': count}
+                       for city, count in traffic.items() if city in coords]
         })
+
 
 class PivotData(APIView):
     """数据透视表接口
@@ -1548,69 +1034,10 @@ class PivotData(APIView):
     
 
 class RealtimeData(APIView):
-    """实时数据监控接口"""
-    permission_classes = [permissions.IsAuthenticated]
-    
-    def get(self, request):
-        user = request.user
-        if not is_app_admin(user):
-            return Response({'detail': '权限不足'}, status=403)
-        
-        # 在实际应用中，应该从缓存或实时计算获取这些数据
-        # 这里使用模拟数据
-        
-        # 当前在线用户数
-        online_users = random.randint(80, 300)
-        
-        # 实时转化率
-        conversion_rate = round(random.uniform(2.5, 8.5), 2)
-        
-        # 每分钟搜索次数
-        searches_per_minute = random.randint(15, 80)
-        
-        # 生成过去30分钟的历史数据
-        timestamps = []
-        online_history = []
-        conversion_history = []
-        search_history = []
-        
-        current_time = now()
-        for i in range(30, 0, -1):
-            timestamp = (current_time - datetime.timedelta(minutes=i)).strftime('%H:%M')
-            timestamps.append(timestamp)
-            
-            # 生成历史数据点，添加一些波动
-            online_history.append(max(10, online_users + random.randint(-50, 50)))
-            conversion_history.append(max(0.1, conversion_rate + random.uniform(-2.0, 2.0)))
-            search_history.append(max(5, searches_per_minute + random.randint(-15, 15)))
-        
-        # 添加当前数据点
-        timestamps.append(current_time.strftime('%H:%M'))
-        online_history.append(online_users)
-        conversion_history.append(conversion_rate)
-        search_history.append(searches_per_minute)
-        
-        # 实时订单统计
-        recent_order_count = random.randint(5, 30)  # 最近10分钟的订单数
-        pending_payments = random.randint(2, 15)  # 待支付订单
-        
-        return Response({
-            'current': {
-                'online_users': online_users,
-                'conversion_rate': conversion_rate,
-                'searches_per_minute': searches_per_minute,
-                'recent_order_count': recent_order_count,
-                'pending_payments': pending_payments,
-                'timestamp': current_time.strftime('%Y-%m-%d %H:%M:%S')
-            },
-            'history': {
-                'timestamps': timestamps,
-                'online_users': online_history,
-                'conversion_rate': conversion_history,
-                'searches_per_minute': search_history
-            }
-        })
+    permission_classes = [IsAdminUser]
 
+    def get(self, request):
+        return Response(reporting.realtime())
 
 
 class MultiDimensionAnalysisView(APIView):
@@ -1983,45 +1410,29 @@ class RouteRecommendationView(APIView):
 
         返回当前用户的航线推荐。
         """
-        from .services import CollaborativeFilteringEngine, PopularRouteService
+        from .services import CollaborativeFilteringEngine, PopularRouteService, available_route_options
 
-        # 获取 limit 参数，默认为 5
         try:
             limit = int(request.query_params.get('limit', 5))
-            if limit <= 0:
-                limit = 5
+            limit = min(limit, 30) if limit > 0 else 5
         except (ValueError, TypeError):
             limit = 5
 
-        # 检查用户是否已登录
-        user = request.user
-        if user.is_authenticated:
-            # 已登录用户：尝试协同过滤推荐
-            engine = CollaborativeFilteringEngine()
-            recommendations = engine.generate_recommendations(
-                user_id=user.id,
-                limit=limit
+        available = available_route_options()
+        recommendations = []
+        kind = 'popular'
+        if available and request.user.is_authenticated:
+            matches = CollaborativeFilteringEngine().generate_recommendations(
+                user_id=request.user.pk, limit=limit, valid_routes=set(available)
             )
-
+            recommendations = [{**available[row['route']], **row} for row in matches]
             if recommendations:
-                # 有推荐结果，返回协同过滤推荐
-                return Response({
-                    'recommendation_type': 'collaborative',
-                    'recommendations': recommendations,
-                    'total': len(recommendations)
-                })
+                kind = 'collaborative'
 
-        # 未登录用户或冷启动用户：返回热门航线推荐
-        popular_service = PopularRouteService()
-        popular_routes = popular_service.get_popular_routes(limit=limit)
-
-        # 为热门航线添加 predicted_score 字段以保持响应格式一致
-        for route in popular_routes:
-            if 'predicted_score' not in route:
-                route['predicted_score'] = None
-
+        if not recommendations:
+            recommendations = PopularRouteService().get_popular_routes(limit, available)
         return Response({
-            'recommendation_type': 'popular',
-            'recommendations': popular_routes,
-            'total': len(popular_routes)
+            'recommendation_type': kind,
+            'recommendations': recommendations,
+            'total': len(recommendations)
         })

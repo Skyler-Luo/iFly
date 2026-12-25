@@ -80,6 +80,8 @@ class Order(models.Model):
         null=True,
         verbose_name='联系人邮箱'
     )
+    price_details = models.JSONField(default=list, blank=True, verbose_name='下单金额明细')
+    cancel_reason = models.CharField(max_length=255, blank=True, default='', verbose_name='取消原因')
     remarks = models.TextField(max_length=500, blank=True, default='', verbose_name='订单备注')
     expires_at = models.DateTimeField(
         blank=True,
@@ -191,6 +193,8 @@ class Ticket(models.Model):
         null=True,
         verbose_name='值机时间'
     )
+    refund_reason = models.CharField(max_length=255, blank=True, default='', verbose_name='退票原因')
+    refunded_amount = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True, verbose_name='退票金额')
     boarding_pass_number = models.CharField(
         max_length=20,
         blank=True,

@@ -1,12 +1,12 @@
 <template>
     <div class="admin-navigation">
         <div class="admin-logo">
-            <img src="../assets/logo.png" alt="iFly Logo" />
-            <span>iFly 管理中心</span>
+            <img v-if="site.logo_url" :src="site.logo_url" alt="" />
+            <span>{{ site.site_name }} 管理中心</span>
         </div>
 
         <nav class="nav-menu">
-            <router-link to="/admin/dashboard" class="nav-item" active-class="active">
+            <router-link to="/admin" class="nav-item" active-class="active">
                 <i class="fas fa-tachometer-alt"></i>
                 <span>控制面板</span>
             </router-link>
@@ -26,29 +26,26 @@
                 <span>订单管理</span>
             </router-link>
 
-            <router-link to="/admin/flight-analytics" class="nav-item" active-class="active">
+            <router-link to="/admin/analytics/flights" class="nav-item" active-class="active">
                 <i class="fas fa-chart-line"></i>
                 <span>航班分析</span>
             </router-link>
 
-            <router-link to="/admin/revenue" class="nav-item" active-class="active">
+            <router-link to="/admin/analytics/revenue" class="nav-item" active-class="active">
                 <i class="fas fa-money-bill-wave"></i>
                 <span>收入管理</span>
             </router-link>
 
-            <router-link to="/admin/settings" class="nav-item" active-class="active">
+            <router-link v-if="user?.can_manage_settings" to="/admin/settings" class="nav-item" active-class="active">
                 <i class="fas fa-cogs"></i>
                 <span>系统设置</span>
             </router-link>
         </nav>
 
         <div class="admin-info">
-            <div class="admin-avatar">
-                <img src="../assets/admin-avatar.jpg" alt="Admin" />
-            </div>
             <div class="admin-details">
-                <div class="admin-name">管理员</div>
-                <div class="admin-role">超级管理员</div>
+                <div class="admin-name">{{ user?.username }}</div>
+                <div class="admin-role">{{ user?.role === 'admin' ? '管理员' : '普通用户' }}</div>
             </div>
             <div class="admin-actions">
                 <button class="action-button" @click="logout" title="退出登录">
@@ -61,10 +58,12 @@
 
 <script>
 import tokenManager from '../utils/tokenManager'
+import { site } from '@/services/site'
 import api from '../services/api'
 
 export default {
     name: 'AdminNavigation',
+    setup: () => ({ site, user: tokenManager.getUser() }),
     methods: {
         async logout() {
             try {

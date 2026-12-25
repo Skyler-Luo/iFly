@@ -16,11 +16,12 @@ from django.utils import timezone
 from django.db import transaction
 
 # 设置Django环境
-os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'iFly.settings')
+os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'iFly.settings_demo')
 django.setup()
 
 # 导入核心模型
 from accounts.models import User, Passenger
+from core.demo import require_demo_database
 from flight.models import Flight
 from booking.models import Order, Ticket, RescheduleLog
 from notifications.models import Notification
@@ -1410,7 +1411,10 @@ def main():
     print("iFly 测试数据生成 v2.0")
     print("=" * 70)
 
-    # 清除旧数据
+    require_demo_database()
+    from django.core.management import call_command
+    call_command('migrate', interactive=False, verbosity=0)
+    print('只重建开发演示库 db.demo.sqlite3')
     clear_existing_data()
     
     # 创建城市和机场数据（地图需要）

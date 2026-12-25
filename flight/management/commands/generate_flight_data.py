@@ -1,6 +1,7 @@
 import random
 from datetime import timedelta
 from django.core.management.base import BaseCommand
+from core.demo import require_demo_database
 from flight.models import Flight
 from django.utils import timezone
 
@@ -11,6 +12,7 @@ class Command(BaseCommand):
         parser.add_argument('count', type=int, help='要生成的航班数量')
 
     def handle(self, *args, **options):
+        require_demo_database()
         count = options['count']
         self.stdout.write(self.style.SUCCESS(f'开始生成 {count} 条航班数据'))
 

@@ -9,6 +9,7 @@ from datetime import timedelta
 from decimal import Decimal
 from typing import Dict, Any
 
+from django.conf import settings
 from django.db import transaction
 from django.db.models import F, Prefetch, QuerySet
 from django.utils import timezone
@@ -230,16 +231,19 @@ class TimeoutService:
             flight_seat_counts[flight_id] += 1
         
         # 释放座位
-        for flight_id, count in flight_seat_counts.items():
+        for flight_id, count in sorted(flight_seat_counts.items()):
             flight = Flight.objects.get(pk=flight_id)
             InventoryService.release_seats(flight, count)
         
         # 更新机票状态为已取消
-        tickets.update(status='canceled')
+        tickets.update(status='canceled', updated_at=timezone.now())
         
         # 更新订单状态为已取消
         locked_order.status = 'canceled'
-        locked_order.save(update_fields=['status'])
+        locked_order.cancel_reason = '超过支付时限，订单已自动取消'
+        locked_order.save(update_fields=['status', 'cancel_reason'])
+        from notifications.services import create_timeout_notification
+        create_timeout_notification(locked_order.user, locked_order)
         from payments.models import Payment
         Payment.objects.filter(order=locked_order, status='pending').update(
             status='failed', updated_at=timezone.now()
@@ -248,7 +252,7 @@ class TimeoutService:
         return True
     
     @staticmethod
-    def process_all_expired_orders() -> dict:
+    def process_all_expired_orders(limit=None) -> dict:
         """
         处理所有超时订单。
         
@@ -265,7 +269,9 @@ class TimeoutService:
             'errors': []
         }
         
-        expired_orders = TimeoutService.get_expired_orders()
+        expired_orders = TimeoutService.get_expired_orders().order_by('expires_at', 'pk')
+        if limit is not None:
+            expired_orders = expired_orders[:limit]
         
         for order in expired_orders:
             try:
@@ -494,6 +500,12 @@ class ReschedulingService:
         fee_info = ReschedulingService.calculate_reschedule_fee(
             locked_ticket, target_flight, target_cabin_class
         )
+
+        if not settings.DEMO_PAYMENTS_ENABLED and (fee_info['total_to_pay'] or fee_info['refund_amount']):
+            raise ValidationError({
+                'code': 'SETTLEMENT_UNAVAILABLE',
+                'message': '该改签需补款或退款，当前未接入支付渠道，原机票已保留',
+            })
 
         # 释放原航班座位
         InventoryService.release_seats(original_flight, 1)

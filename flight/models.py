@@ -20,12 +20,22 @@ class Flight(models.Model):
         ('departed', '已起飞'),
         ('canceled', '已取消'),
     ]
-    flight_number = models.CharField(max_length=10, unique=True, verbose_name='航班号')
+    flight_number = models.CharField(max_length=10, verbose_name='航班号')
     airline_name = models.CharField(max_length=50, verbose_name='航空公司', default='')
     departure_city = models.CharField(max_length=50, verbose_name='出发城市')
     arrival_city = models.CharField(max_length=50, verbose_name='到达城市')
     departure_time = models.DateTimeField(verbose_name='起飞时间')
     arrival_time = models.DateTimeField(verbose_name='到达时间')
+    departure_airport = models.CharField(max_length=80, blank=True, default='', verbose_name='出发机场')
+    arrival_airport = models.CharField(max_length=80, blank=True, default='', verbose_name='到达机场')
+    departure_airport_code = models.CharField(max_length=3, blank=True, default='', verbose_name='出发机场三字码')
+    arrival_airport_code = models.CharField(max_length=3, blank=True, default='', verbose_name='到达机场三字码')
+    departure_terminal = models.CharField(max_length=16, blank=True, default='', verbose_name='出发航站楼')
+    arrival_terminal = models.CharField(max_length=16, blank=True, default='', verbose_name='到达航站楼')
+    boarding_time = models.DateTimeField(null=True, blank=True, verbose_name='登机时间')
+    actual_departure_time = models.DateTimeField(null=True, blank=True, verbose_name='实际起飞时间')
+    actual_arrival_time = models.DateTimeField(null=True, blank=True, verbose_name='实际到达时间')
+    gate = models.CharField(max_length=10, blank=True, default='', verbose_name='登机口')
     price = models.DecimalField(max_digits=10, decimal_places=2, verbose_name='票价')
     discount = models.DecimalField(
         max_digits=3, decimal_places=2, default=1.0, verbose_name='折扣率'
@@ -42,6 +52,7 @@ class Flight(models.Model):
     # 座位布局设置：排数和每排座位数
     seat_rows = models.IntegerField(default=0, verbose_name='座位排数')
     seats_per_row = models.IntegerField(default=0, verbose_name='每排座位数')
+    direct_flight = models.BooleanField(null=True, blank=True, verbose_name='是否直飞')
     is_international = models.BooleanField(default=False, verbose_name='是否国际航班')
     meal_service = models.BooleanField(default=True, verbose_name='提供餐食')
     baggage_allowance = models.IntegerField(default=20, verbose_name='行李额度(kg)')
@@ -57,6 +68,9 @@ class Flight(models.Model):
     class Meta:
         verbose_name = '航班'
         verbose_name_plural = '航班'
+        constraints = [
+            models.UniqueConstraint(fields=['flight_number', 'departure_time'], name='unique_flight_departure')
+        ]
         indexes = [
             models.Index(fields=['departure_city', 'arrival_city', 'departure_time']),
             models.Index(fields=['status', 'departure_time']),

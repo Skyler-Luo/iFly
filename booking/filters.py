@@ -2,6 +2,8 @@
 订单与机票模块过滤器定义。
 """
 import django_filters
+from django.db.models import Q
+from django.utils import timezone
 from .models import Order, Ticket
 
 
@@ -65,12 +67,14 @@ class TicketFilter(django_filters.FilterSet):
         if not value:
             return queryset
         
-        status_map = {
-            'VALID': 'valid',
-            'UNUSED': 'valid',
-            'USED': 'used',
-            'REFUNDED': 'refunded',
-        }
-        
-        backend_status = status_map.get(value.upper(), value.lower())
-        return queryset.filter(status=backend_status)
+        token = value.upper()
+        if token == 'PENDING':
+            return queryset.filter(status='valid', order__status='pending')
+        if token in ('UNUSED', 'EXPIRED', 'FLIGHT_CANCELED'):
+            paid = queryset.filter(status='valid', order__status__in=['paid', 'completed'])
+            if token == 'FLIGHT_CANCELED':
+                return paid.filter(flight__status='canceled')
+            paid = paid.exclude(flight__status='canceled')
+            departed = Q(flight__status='departed') | Q(flight__departure_time__lte=timezone.now())
+            return paid.filter(departed) if token == 'EXPIRED' else paid.exclude(departed)
+        return queryset.filter(status=value.lower())

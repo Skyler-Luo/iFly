@@ -57,7 +57,7 @@
           <el-button type="primary" link @click="showPayment(row)">流水</el-button>
           <el-button v-if="row.status === 'pending'" link type="danger" :disabled="busy" @click="change(row, 'canceled')">取消</el-button>
           <el-button v-if="row.status === 'paid'" link type="primary" :disabled="busy" @click="change(row, 'completed')">完成</el-button>
-          <el-button v-if="row.refundable" link type="danger" :disabled="busy" @click="change(row, 'refunded')">退款</el-button>
+          <el-button v-if="row.refundable" link type="danger" :disabled="busy" @click="change(row, 'refunded')">演示退款</el-button>
         </template>
       </el-table-column>
     </AdminTable>
@@ -92,7 +92,7 @@ function orderRow(order) {
     names: visible.map(t => t.passenger_name).join('、'),
     flights: [...new Set(visible.map(t => t.flight_number + ' ' + t.departure_city + ' → ' + t.arrival_city))].join('、'),
     departure: shanghaiTime(visible[0]?.departure_time),
-    refundable: ['paid', 'completed'].includes(order.status) && !partialRefund &&
+    refundable: order.payment_mode === 'demo' && ['paid', 'completed'].includes(order.status) && !partialRefund &&
       current.length > 0 && current.every(t => t.status === 'valid' && !t.checked_in)
   }
 }
@@ -169,7 +169,7 @@ export default {
     async change(row, target) {
       const label = { completed: '标记完成', canceled: '取消订单', refunded: '整单退款' }[target]
       const message = target === 'refunded'
-        ? '确认退还订单 ' + row.order_number + ' 的全部金额 ' + yuan(row.amount) + ' 并释放座位？'
+        ? '演示操作不会真实转账。确认退还订单 ' + row.order_number + ' 的全部金额 ' + yuan(row.amount) + ' 并释放座位？'
         : '确认对订单 ' + row.order_number + ' 执行“' + label + '”？'
       if (this.busy || !await this.$confirm(message, label, {
         type: 'warning', confirmButtonText: label, cancelButtonText: '返回'

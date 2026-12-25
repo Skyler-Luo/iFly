@@ -64,8 +64,10 @@
             <h3>10. 隐私政策更新</h3>
             <p>我们可能会不时更新本隐私政策。更新后的政策将在我们的网站上发布，并在发布时立即生效。我们建议您定期查看本政策以了解任何变更。</p>
 
-            <h3>11. 联系我们</h3>
-            <p>如果您对本隐私政策或我们的隐私实践有任何疑问，请通过 privacy@ifly.com 与我们联系。</p>
+            <template v-if="site.contact_email || site.contact_phone">
+                <h3>11. 联系我们</h3>
+                <p>如有疑问，请通过 {{ site.contact_email || site.contact_phone }} 联系我们。</p>
+            </template>
         </div>
         <template #footer>
             <span class="dialog-footer">
@@ -76,7 +78,9 @@
 </template>
 
 <script>
+import { site } from '@/services/site'
 export default {
+    setup: () => ({ site }),
     name: 'PrivacyPolicy',
     props: {
         visible: {

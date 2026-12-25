@@ -19,7 +19,7 @@ class SystemLog(models.Model):
     action = models.CharField(max_length=50, verbose_name='操作类型')
     detail = models.TextField(verbose_name='操作详情')
     ip_address = models.CharField(max_length=50, verbose_name='IP地址')
-    created_at = models.DateTimeField(auto_now_add=True, verbose_name='创建时间')
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True, verbose_name='创建时间')
 
     class Meta:
         verbose_name = '系统日志'

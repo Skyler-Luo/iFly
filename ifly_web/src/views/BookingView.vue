@@ -31,7 +31,7 @@
 
                     <flight-summary v-if="flight" :flight="flight" :cabin-class="cabinClass" />
                     <el-alert v-if="isNextDisabled" :closable="false" type="warning" show-icon
-                        :title="flight ? '当前航班或舱位余票不足，请重新选择航班' : '无法加载航班，请重新选择航班'" />
+                        :title="capacityMessage" />
 
                     <div class="section-action">
                         <el-button type="primary" @click="nextStep" :disabled="isNextDisabled">
@@ -124,6 +124,10 @@
                         </div>
                     </div>
 
+                    <el-alert v-if="flight" :closable="false" show-icon
+                        :type="flight.payment_mode === 'demo' ? 'info' : 'warning'"
+                        :title="flight.payment_mode === 'demo' ? '演示环境下单、支付和退款均不涉及真实资金。' :
+                            '当前未接入支付渠道。提交后订单将保持待付款状态，到期自动取消。'" />
                     <div class="booking-agreement">
                         <el-checkbox v-model="agreementChecked">我已阅读并同意</el-checkbox>
                         <el-button link @click="terms = true">《服务条款》</el-button>和
@@ -169,12 +173,13 @@
                 </div>
                 <h2>订单创建成功</h2>
                 <p>您的订单号: {{ orderNumber }}</p>
-                <p>请前往支付页面完成付款</p>
+                <p v-if="flight?.payment_mode === 'demo'">可继续完成演示支付，不会实际扣款。</p>
+                <p v-else>当前未接入支付渠道，请在订单详情查看状态。</p>
                 <p v-if="returnQuery">去程与返程分别出票。支付后可继续预订返程。</p>
                 <div class="dialog-footer">
                     <el-button v-if="returnQuery" @click="$router.push({ name: 'flights', query: returnQuery })">先选返程</el-button>
-                    <el-button type="primary" @click="goToPayment">立即支付</el-button>
-                    <el-button @click="goToOrderDetail">稍后支付</el-button>
+                    <el-button v-if="flight?.payment_mode === 'demo'" type="primary" @click="goToPayment">演示支付</el-button>
+                    <el-button @click="goToOrderDetail">查看订单</el-button>
                 </div>
             </div>
         </el-dialog>
@@ -188,6 +193,7 @@ import ContactForm from '@/components/ContactForm.vue'
 import TermsOfService from '@/components/TermsOfService.vue'
 import PrivacyPolicy from '@/components/PrivacyPolicy.vue'
 import api from '@/services/api'
+import { site } from '@/services/site'
 import tokenManager from '@/utils/tokenManager'
 import { maskIdNumber } from '@/utils/idMasking'
 import { cabinNames, shanghaiTime } from '@/utils/flightDisplay'
@@ -207,6 +213,12 @@ export default {
         saved: [], savedPage: 1, savedTotal: 0
     }),
     computed: {
+        capacityMessage() {
+            if (this.passengerCount > site.max_passengers_per_order) {
+                return '每单最多预订 ' + site.max_passengers_per_order + ' 位乘客，请重新选择人数'
+            }
+            return this.flight ? '当前航班或舱位余票不足，请重新选择航班' : '无法加载航班，请重新选择航班'
+        },
         cabinLabel() { return cabinNames[this.cabinClass] },
         cabinPrice() { return Number(this.flight?.cabin_price ?? 0) },
         totalPrice() {
@@ -217,7 +229,7 @@ export default {
         },
         hasSavedPassengers() { return tokenManager.isAuthenticated() },
         isNextDisabled() {
-            return !this.flight || this.flight.status !== 'scheduled' ||
+            return this.passengerCount > site.max_passengers_per_order || !this.flight || this.flight.status !== 'scheduled' ||
                 this.flight.available_seats < this.passengerCount || new Date(this.flight.departure_time) <= new Date()
         },
         returnQuery() {

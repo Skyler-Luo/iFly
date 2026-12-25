@@ -133,6 +133,10 @@
               </div>
             </div>
 
+            <el-alert v-if="feePreview.blocked" type="warning" :closable="false"
+              title="本次改签需补款或退款，当前未接入支付渠道，原机票将保留。" />
+            <el-alert v-else-if="feePreview.demo" type="info" :closable="false"
+              title="演示结算会变更机票和库存，不会实际扣款或退款。" />
             <div class="fee-detail">
               <div class="fee-row">
                 <span class="label">原票价:</span>
@@ -166,10 +170,10 @@
             <el-button 
               type="primary" 
               :loading="isRescheduling"
-              :disabled="isLoadingPreview || !feePreview"
+              :disabled="isLoadingPreview || !feePreview || feePreview.blocked"
               @click="executeReschedule"
             >
-              确认改签
+              {{ feePreview?.demo ? "确认改签并演示结算" : "确认改签" }}
             </el-button>
           </div>
         </div>
@@ -324,7 +328,10 @@ export default {
         const data = response.data || response
         // 后端返回 { fee_info: { original_price, new_price, ... }, ... }
         const feeInfo = data.fee_info || data
+        const demo = data.payment_mode === 'demo'
+        const needsPayment = Number(feeInfo.total_to_pay) > 0 || Number(feeInfo.refund_amount) > 0
         this.feePreview = {
+          demo: demo && needsPayment, blocked: !demo && needsPayment,
           originalPrice: parseFloat(feeInfo.original_price) || 0,
           newPrice: parseFloat(feeInfo.new_price) || 0,
           priceDifference: parseFloat(feeInfo.price_difference) || 0,
@@ -342,7 +349,7 @@ export default {
     },
 
     async executeReschedule() {
-      if (!this.feePreview || this.isLoadingPreview || this.isRescheduling) return
+      if (!this.feePreview || this.feePreview.blocked || this.isLoadingPreview || this.isRescheduling) return
       this.isRescheduling = true
       this.error = null
       

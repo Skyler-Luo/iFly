@@ -1,4 +1,7 @@
-from rest_framework import generics
+from rest_framework import generics, permissions
+from rest_framework.response import Response
+from rest_framework.views import APIView
+from .services import SettingsService
 
 from core.models import City, PopularRoute
 from core.serializers import (
@@ -31,3 +34,11 @@ class PopularRouteListView(generics.ListAPIView):
         if limit and limit.isdigit():
             queryset = queryset[:int(limit)]
         return queryset
+
+
+class PublicSiteSettings(APIView):
+    authentication_classes = []
+    permission_classes = [permissions.AllowAny]
+
+    def get(self, request):
+        return Response(SettingsService.public_settings())

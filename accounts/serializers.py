@@ -9,7 +9,7 @@ from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
 from rest_framework import serializers
-from rest_framework.authtoken.models import Token
+from .authentication import revoke_all
 from rest_framework.exceptions import PermissionDenied
 
 from .models import Passenger, User
@@ -32,6 +32,7 @@ class UserSerializer(serializers.ModelSerializer):
 
     avatar_url = serializers.SerializerMethodField()
     is_admin = serializers.SerializerMethodField()
+    can_manage_settings = serializers.BooleanField(source='is_staff', read_only=True)
 
     def get_is_admin(self, obj):
         return is_app_admin(obj)
@@ -40,7 +41,7 @@ class UserSerializer(serializers.ModelSerializer):
         model = User
         fields = [
             'id', 'username', 'email', 'phone', 'role', 'is_active', 'is_admin',
-            'date_joined', 'last_login', 'avatar', 'avatar_url', 
+            'date_joined', 'last_login', 'avatar', 'avatar_url', 'can_manage_settings',
             'real_name', 'id_card', 'gender', 'address'
         ]
         read_only_fields = ['id', 'date_joined', 'last_login']
@@ -103,6 +104,7 @@ class AdminUserSerializer(UserSerializer):
 
     @transaction.atomic
     def update(self, instance, validated_data):
+        instance = User.objects.select_for_update().get(pk=instance.pk)
         password = validated_data.pop('password', None)
         if password:
             instance.set_password(password)
@@ -110,7 +112,7 @@ class AdminUserSerializer(UserSerializer):
         if password or validated_data.get('is_active') is False or (
             'role' in validated_data and validated_data['role'] != instance.role
         ):
-            Token.objects.filter(user=instance).delete()
+            revoke_all(instance)
         for field, value in validated_data.items():
             setattr(instance, field, value)
         if validated_data:

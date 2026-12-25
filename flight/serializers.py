@@ -2,6 +2,7 @@ from collections import Counter
 from decimal import Decimal
 from math import ceil
 
+from django.utils import timezone
 from rest_framework import serializers
 from .models import Flight
 from .seating import SeatLayout
@@ -36,15 +37,26 @@ class FlightSerializer(serializers.ModelSerializer):
 
     def update(self, instance, validated_data):
         # 售罄和恢复余票不属于运行计划变更。
-        fields = ('flight_number', 'departure_time', 'arrival_time', 'departure_city', 'arrival_city')
+        fields = ('flight_number', 'departure_time', 'arrival_time', 'departure_city', 'arrival_city',
+                  'actual_departure_time', 'actual_arrival_time', 'gate', 'boarding_time',
+                  'departure_airport', 'arrival_airport', 'departure_airport_code', 'arrival_airport_code',
+                  'departure_terminal', 'arrival_terminal', 'direct_flight')
         changed = any(key in validated_data and validated_data[key] != getattr(instance, key) for key in fields)
         status = validated_data.get('status', instance.status)
         if status != instance.status and {status, instance.status} != {'full', 'scheduled'}:
             changed = True
+        gate_changed = 'gate' in validated_data and validated_data['gate'] != instance.gate
         flight = super().update(instance, validated_data)
+        if gate_changed:
+            flight.ticket_set.filter(checked_in=True, status__in=['valid', 'used']).update(
+                gate=flight.gate or '待公布', updated_at=timezone.now()
+            )
         if changed:
             notify_subscribers([flight.pk])
         return flight
+
+    def validate_flight_number(self, value):
+        return value.strip().upper()
 
     def get_cabin_fares(self, obj):
         return {cabin: cabin_fare(obj, cabin) for cabin in CABIN_MULTIPLIERS}
@@ -55,6 +67,7 @@ class FlightSerializer(serializers.ModelSerializer):
         extra_kwargs = {
             **FareSerializer.Meta.extra_kwargs,
             'capacity': {'min_value': 1},
+            'baggage_allowance': {'min_value': 0},
             'available_seats': {'required': False, 'min_value': 0},
             'seat_rows': {'min_value': 0},
             'seats_per_row': {'min_value': 0, 'max_value': 26},
@@ -68,6 +81,28 @@ class FlightSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({'arrival_time': '到达时间必须晚于起飞时间'})
         if value('arrival_city') == value('departure_city'):
             raise serializers.ValidationError({'arrival_city': '出发地和目的地不能相同'})
+
+        for key in ('departure_airport_code', 'arrival_airport_code'):
+            if attrs.get(key):
+                code = attrs[key].upper()
+                if not (len(code) == 3 and code.isascii() and code.isalpha()):
+                    raise serializers.ValidationError({key: '机场三字码须为 3 个英文字母'})
+                attrs[key] = code
+        if value('boarding_time') and value('boarding_time') >= (value('actual_departure_time') or value('departure_time')):
+            raise serializers.ValidationError({'boarding_time': '登机时间应早于起飞时间'})
+
+        actual_departure = value('actual_departure_time')
+        actual_arrival = value('actual_arrival_time')
+        if actual_departure or actual_arrival:
+            if value('status') == 'canceled':
+                raise serializers.ValidationError({'status': '取消航班不能同时保留实际起降时间'})
+            if not actual_departure or (actual_arrival and actual_arrival <= actual_departure):
+                raise serializers.ValidationError({'actual_arrival_time': '请填写实际起飞时间，到达时间须晚于起飞时间'})
+            if (actual_arrival or actual_departure) > timezone.now():
+                raise serializers.ValidationError({'actual_departure_time': '实际起降时间不能晚于当前时间'})
+            if 'status' in attrs and attrs['status'] != 'departed':
+                raise serializers.ValidationError({'status': '如需恢复待起飞状态，请先清空实际起降时间'})
+            attrs['status'] = 'departed'
 
         capacity = value('capacity')
         if self.instance:

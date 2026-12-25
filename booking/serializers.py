@@ -1,15 +1,30 @@
 from datetime import timedelta
 
+from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 from rest_framework import serializers
 
+from core.config.airport_data import airport_label
 from core.services import SettingsService
 from core.utils import mask_id_number
 from flight.models import Flight
 from flight.pricing import AIRPORT_FEE, FUEL_FEE, cabin_fare, refund_fee
 from .models import Order, Ticket
 from .services import TimeoutService, InventoryService
+
+
+class OrderActionSerializer(serializers.Serializer):
+    reason = serializers.CharField(max_length=255, allow_blank=True, default='')
+
+
+class CheckinLookupSerializer(serializers.Serializer):
+    ticket_number = serializers.CharField(max_length=50)
+    id_number = serializers.CharField(max_length=50)
+    passenger_name = serializers.CharField(max_length=100, required=False)
+    flight_number = serializers.CharField(max_length=20, required=False)
+    phone = serializers.CharField(max_length=20)
+
 
 class TicketSerializer(serializers.ModelSerializer):
     passenger_id_number = serializers.SerializerMethodField()
@@ -35,6 +50,10 @@ class TicketSerializer(serializers.ModelSerializer):
     frontend_status = serializers.SerializerMethodField()
     refund_fee = serializers.SerializerMethodField()
     checkin_open_time = serializers.SerializerMethodField()
+    payment_mode = serializers.SerializerMethodField()
+
+    def get_payment_mode(self, obj):
+        return 'demo' if settings.DEMO_PAYMENTS_ENABLED else 'unavailable'
 
     def _rules(self):
         if 'business_rules' not in self.context:
@@ -42,6 +61,8 @@ class TicketSerializer(serializers.ModelSerializer):
         return self.context['business_rules']
 
     def get_refund_fee(self, obj):
+        if obj.refunded_amount is not None:
+            return obj.price - obj.refunded_amount
         return refund_fee(obj.price, self._rules()['refund_fee_rate'])
 
     def get_checkin_open_time(self, obj):
@@ -74,52 +95,22 @@ class TicketSerializer(serializers.ModelSerializer):
         return obj.flight.airline_name if obj.flight else "未知航空"
 
     def get_airline_logo(self, obj):
-        # 返回默认LOGO或航空公司LOGO
-        return getattr(obj.flight, 'airline_logo', None) or "https://picsum.photos/id/24/40/40"
+        return None
 
     def get_departure_airport(self, obj):
-        if not obj.flight:
-            return None
-        # 尝试获取更详细的机场信息
-        try:
-            return f"{obj.flight.departure_city}机场"
-        except:
-            return None
+        return airport_label(obj.flight, 'departure')
 
     def get_arrival_airport(self, obj):
-        if not obj.flight:
-            return None
-        # 尝试获取更详细的机场信息
-        try:
-            return f"{obj.flight.arrival_city}机场"
-        except:
-            return None
+        return airport_label(obj.flight, 'arrival')
 
     def get_duration(self, obj):
-        """计算飞行持续时间（分钟）"""
-        if not obj.flight or not obj.flight.departure_time or not obj.flight.arrival_time:
-            return 0
-
-        try:
-            from datetime import datetime
-            departure = obj.flight.departure_time
-            arrival = obj.flight.arrival_time
-            # 确保处理的是datetime对象
-            if isinstance(departure, str):
-                departure = datetime.fromisoformat(departure.replace('Z', '+00:00'))
-            if isinstance(arrival, str):
-                arrival = datetime.fromisoformat(arrival.replace('Z', '+00:00'))
-
-            duration = (arrival - departure).total_seconds() / 60
-            return int(duration)
-        except Exception as e:
-            return 120  # 默认2小时
+        flight = obj.flight
+        if not flight.departure_time or not flight.arrival_time:
+            return None
+        return int((flight.arrival_time - flight.departure_time).total_seconds() // 60)
 
     def get_flight_status(self, obj):
-        """获取航班状态"""
-        if not obj.flight:
-            return "scheduled"
-        return getattr(obj.flight, 'status', 'scheduled')
+        return obj.flight.status
 
     def get_order_number(self, obj):
         """获取订单编号"""
@@ -137,10 +128,10 @@ class TicketSerializer(serializers.ModelSerializer):
             'airline': obj.flight.airline_name or '未知航空',
             'flight_number': obj.flight.flight_number,
             'departure_city': obj.flight.departure_city,
-            'departure_airport': f"{obj.flight.departure_city}机场",
+            'departure_airport': self.get_departure_airport(obj),
             'departure_time': obj.flight.departure_time.isoformat() if obj.flight.departure_time else None,
             'arrival_city': obj.flight.arrival_city,
-            'arrival_airport': f"{obj.flight.arrival_city}机场",
+            'arrival_airport': self.get_arrival_airport(obj),
             'arrival_time': obj.flight.arrival_time.isoformat() if obj.flight.arrival_time else None,
         }
 
@@ -166,20 +157,16 @@ class TicketSerializer(serializers.ModelSerializer):
 
     def get_frontend_status(self, obj):
         """获取前端状态"""
-        from django.utils import timezone
 
-        # 后端状态到前端状态的映射
-        if obj.status == 'refunded':
-            return 'REFUNDED'
-        elif obj.status == 'used':
-            return 'USED'
-        elif obj.status == 'valid':
-            # 检查是否已过期（航班已起飞）
-            if obj.flight and obj.flight.departure_time:
-                if obj.flight.departure_time < timezone.now():
-                    return 'EXPIRED'
-            return 'UNUSED'
-        return obj.status.upper()
+        if obj.status != 'valid':
+            return obj.status.upper()
+        if obj.order.status not in ('paid', 'completed'):
+            return obj.order.status.upper()
+        if obj.flight.status == 'canceled':
+            return 'FLIGHT_CANCELED'
+        if obj.flight.status == 'departed' or obj.flight.departure_time <= timezone.now():
+            return 'EXPIRED'
+        return 'UNUSED'
 
 
 class OrderSerializer(serializers.ModelSerializer):
@@ -190,13 +177,18 @@ class OrderSerializer(serializers.ModelSerializer):
     status = serializers.CharField(read_only=True)
     # 添加剩余支付时间字段
     remaining_time = serializers.SerializerMethodField(read_only=True)
+    payment_mode = serializers.SerializerMethodField()
+
+    def get_payment_mode(self, obj):
+        return 'demo' if settings.DEMO_PAYMENTS_ENABLED else 'unavailable'
     # 添加乘客列表字段（从机票中提取）
     passengers = serializers.SerializerMethodField(read_only=True)
 
     class Meta:
         model = Order
         fields = '__all__'
-        read_only_fields = ('user', 'total_price', 'payment_method', 'paid_at', 'expires_at')
+        read_only_fields = ('user', 'total_price', 'payment_method', 'paid_at', 'expires_at',
+                            'price_details', 'cancel_reason')
 
     def update(self, instance, validated_data):
         # 修改联系人时只更新提交的字段，避免覆盖并发支付或取消的结果。
@@ -297,6 +289,13 @@ class OrderCreateSerializer(serializers.ModelSerializer):
         cabin_class = validated_data.pop('cabin_class')
         seat_numbers = validated_data.pop('seat_numbers', [])  # 座位号可选
         passengers_data = validated_data.pop('passengers')
+        rules = SettingsService.get_business_rules()
+        maximum = rules['max_passengers_per_order']
+        if len(passengers_data) > maximum:
+            raise serializers.ValidationError({'passengers': f'每笔订单最多预订 {maximum} 位乘客'})
+        identities = [(p['id_type'], p['id_number'].strip().upper()) for p in passengers_data]
+        if len(set(identities)) != len(identities):
+            raise serializers.ValidationError({'passengers': '同一乘客不可重复购票'})
         contact_info = validated_data.pop('contact_info')
         payment_method = validated_data.pop('payment_method', None)
         # 将空字符串转换为 None
@@ -346,13 +345,18 @@ class OrderCreateSerializer(serializers.ModelSerializer):
 
         # 计算支付截止时间（默认 30 分钟）
         expires_at = timezone.now() + timedelta(
-            minutes=SettingsService.get_business_rules()['payment_timeout_minutes']
+            minutes=rules['payment_timeout_minutes']
         )
 
         # 创建订单
         order = Order.objects.create(
             user=user,
             total_price=total_price,
+            price_details=[
+                {'name': '票面金额', 'amount': str(base_price * seat_count)},
+                {'name': '机建费', 'amount': str(AIRPORT_FEE * seat_count)},
+                {'name': '燃油附加费', 'amount': str(FUEL_FEE * seat_count)},
+            ],
             status='pending',
             payment_method=payment_method,
             contact_name=contact_info.get('name'),

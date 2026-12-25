@@ -5,6 +5,12 @@ Core 模块服务层。
 """
 import re
 from typing import Optional
+from urllib.parse import urlsplit
+
+from django.conf import settings
+from django.core.exceptions import ValidationError
+from django.core.validators import validate_email, URLValidator
+from django.db import transaction
 from .models import SystemSettings, SettingsHistory
 
 
@@ -15,29 +21,34 @@ class SettingsService:
     提供站点设置和业务规则的读取、更新功能。
     """
     
+    SITE_FIELDS = ('site_name', 'logo_url', 'favicon_url', 'contact_email', 'contact_phone',
+                   'contact_address', 'copyright_text', 'icp_number')
+
     @staticmethod
     def get_site_settings() -> dict:
-        """
-        获取站点设置
-        
-        - 1.1: 站点名称、Logo URL、Favicon
-        - 1.2: 联系邮箱、电话、地址
-        - 1.3: 版权文本、ICP备案号
-        
-        Returns:
-            dict: 包含所有站点设置的字典
-        """
-        return {
-            'site_name': SystemSettings.get_value('site', 'site_name', 'iFly'),
-            'logo_url': SystemSettings.get_value('site', 'logo_url', ''),
-            'favicon_url': SystemSettings.get_value('site', 'favicon_url', ''),
-            'contact_email': SystemSettings.get_value('site', 'contact_email', ''),
-            'contact_phone': SystemSettings.get_value('site', 'contact_phone', ''),
-            'contact_address': SystemSettings.get_value('site', 'contact_address', ''),
-            'copyright_text': SystemSettings.get_value('site', 'copyright_text', ''),
-            'icp_number': SystemSettings.get_value('site', 'icp_number', ''),
+        values = SystemSettings.get_category_settings('site')
+        return {key: values.get(key, 'iFly' if key == 'site_name' else '') for key in SettingsService.SITE_FIELDS}
+
+    @staticmethod
+    def public_settings() -> dict:
+        # 仅公开页面需要的字段，过滤旧初始化命令写入的示例联系方式。
+        data = SettingsService.get_site_settings()
+        examples = {
+            'contact_phone': '400-888-8888', 'contact_email': 'support@ifly.example.com',
+            'contact_address': '北京市朝阳区xxx大厦', 'icp_number': '京ICP备xxxxxxxx号',
+            'copyright_text': '© 2024 iFly. All rights reserved.',
+            'logo_url': '/static/images/logo.png'
         }
-    
+        for key, value in examples.items():
+            if data[key] == value:
+                data[key] = ''
+        for key in ('logo_url', 'favicon_url'):
+            if not SettingsService.validate_url(data[key]):
+                data[key] = ''
+        data['demo_data'] = getattr(settings, 'DEMO_DATA', False)
+        data['max_passengers_per_order'] = SettingsService.get_business_rules()['max_passengers_per_order']
+        return data
+
     @staticmethod
     def get_business_rules() -> dict:
         """
@@ -54,12 +65,14 @@ class SettingsService:
         values = dict(SystemSettings.objects.filter(category='business').values_list('key', 'value'))
         return {
             'payment_timeout_minutes': int(values.get('payment_timeout', '30')),
+            'max_passengers_per_order': min(9, max(1, int(values.get('max_passengers_per_order', '9')))),
             'refund_fee_rate': float(values.get('refund_fee_rate', '0.05')),
             'reschedule_fee_rate': float(values.get('reschedule_fee_rate', '0.05')),
             'checkin_hours_before': int(values.get('checkin_hours', '24')),
         }
 
     @staticmethod
+    @transaction.atomic
     def update_site_settings(data: dict, user=None) -> dict:
         """
         更新站点设置
@@ -74,13 +87,28 @@ class SettingsService:
         Returns:
             dict: 包含 success 状态和可能的 errors 信息
         """
+        if not isinstance(data, dict):
+            return {'success': False, 'errors': {'detail': '请提交站点配置对象'}}
         errors = {}
+        for key, value in data.items():
+            if key not in SettingsService.SITE_FIELDS or not isinstance(value, str):
+                errors[key] = '无效的站点配置'
+        if errors:
+            return {'success': False, 'errors': errors}
+        data = {k: v.strip() for k, v in data.items()}
+        if 'site_name' in data and not data['site_name']:
+            errors['site_name'] = '请输入站点名称'
+        if data.get('contact_email'):
+            try:
+                validate_email(data['contact_email'])
+            except ValidationError:
+                errors['contact_email'] = '邮箱格式不正确'
         
         url_fields = ['logo_url', 'favicon_url']
         for url_field in url_fields:
             if url_field in data and data[url_field]:
                 if not SettingsService.validate_url(data[url_field]):
-                    errors[url_field] = 'Invalid URL format'
+                    errors[url_field] = '请输入有效的 HTTP、HTTPS 或站内路径'
         
         if errors:
             return {'success': False, 'errors': errors}
@@ -91,6 +119,7 @@ class SettingsService:
         return {'success': True}
     
     @staticmethod
+    @transaction.atomic
     def update_business_rules(data: dict, user=None) -> dict:
         """
         更新业务规则设置
@@ -107,6 +136,7 @@ class SettingsService:
         # 字段映射：前端字段名 -> 数据库键名
         field_mapping = {
             'payment_timeout_minutes': 'payment_timeout',
+            'max_passengers_per_order': 'max_passengers_per_order',
             'refund_fee_rate': 'refund_fee_rate',
             'reschedule_fee_rate': 'reschedule_fee_rate',
             'checkin_hours_before': 'checkin_hours',
@@ -136,10 +166,16 @@ class SettingsService:
         if not url:
             return True
         
-        # 支持 http://, https://, 或相对路径 /
-        pattern = r'^(https?://|/)[^\s]*$'
-        return bool(re.match(pattern, url))
-    
+        if not isinstance(url, str) or re.search(r'[\s\\]', url):
+            return False
+        if url.startswith('/'):
+            return not url.startswith('//')
+        try:
+            URLValidator(schemes=['http', 'https'])(url)
+            return urlsplit(url).username is None
+        except (ValidationError, ValueError):
+            return False
+
     @staticmethod
     def get_settings_history(
         category: Optional[str] = None, 
